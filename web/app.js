@@ -21,7 +21,9 @@ async function api(path, body, method=body===undefined?'GET':'POST') {
 function run(button, fn) {return async (...args)=>{if(button?.disabled)return; if(button)button.disabled=true; try {await fn(...args);}catch(e){toast(e.message,'err');}finally{if(button)button.disabled=false;}};}
 function click(id, fn){const b=$(id);b.addEventListener('click',run(b,fn));}
 function modal(title,html){$('modal-title').textContent=title;$('modal-body').innerHTML=html;$('modal').classList.remove('hidden');$('modal-close').focus();}
-function shut(){$('modal').classList.add('hidden');$('modal-body').replaceChildren();}
+let modalCancel=null;
+function closeModal(){$('modal').classList.add('hidden');$('modal-body').replaceChildren();const cancel=modalCancel;modalCancel=null;if(cancel)cancel();}
+function shut(){closeModal();}
 function action(id, fn){$(id).addEventListener('click',e=>{const b=e.target.closest('[data-act]');if(b)void run(b,()=>fn(b.dataset.act,b.dataset.id,b))();});}
 function search(rows, id, keys){const q=val(id).toLowerCase();return q?rows.filter(r=>keys.some(k=>String(r[k]??'').toLowerCase().includes(q))):rows;}
 function rows(id, emptyId, data, render){$(id).innerHTML=data.map(render).join('');$(emptyId).classList.toggle('hidden',!!data.length);}
@@ -84,7 +86,9 @@ function renderPlan(){
 function askKey(message){
   return new Promise(resolve=>{
     modal('Vendor key required',`<p>${esc(message)}</p><label class="field">Vendor key / password<input id="key-prompt-input" type="password" autocomplete="off"></label><div class="btn-row"><button class="btn btn-primary" id="key-prompt-ok">Use key</button><button class="btn" id="key-prompt-cancel">Cancel</button></div>`);
-    const finish=value=>{shut();resolve(value);};
+    let done=false;
+    const finish=value=>{if(done)return;done=true;modalCancel=null;closeModal();resolve(value);};
+    modalCancel=()=>finish('');
     $('key-prompt-ok').addEventListener('click',()=>finish($('key-prompt-input').value));
     $('key-prompt-cancel').addEventListener('click',()=>finish(''));
     $('key-prompt-input').addEventListener('keydown',e=>{if(e.key==='Enter'){e.preventDefault();finish($('key-prompt-input').value);}});
@@ -199,7 +203,7 @@ click('routes-refresh',loadRoutes);click('scan-start',startScan);click('scan-sel
 click('missing-refresh',loadMissing);$('missing-search').addEventListener('input',renderMissing);$('missing-scenario-filter').addEventListener('change',()=>{state.missingScenarioFilter=val('missing-scenario-filter');renderMissing();});action('missing-scenario-body',(_,id)=>{state.missingScenarioFilter=id;$('missing-scenario-filter').value=id;renderMissing();});action('missing-body',async(_,id)=>{const d=await api('library/provide',{asset_path:id});modal('Library matches',(d.warnings?.length?`<div class="banner banner-warn">${d.warnings.map(esc).join('<br>')}</div>`:'')+(d.providers.length?table(['Source','Archive member'],d.providers.map(p=>[esc(p.path),esc(p.entry||'—')])):empty('No matching file found in the configured library.')));});
 click('keys-import-browse',()=>browse('keys-import-path'));click('keys-import-btn',async()=>{const d=await api('keys/import',{path:val('keys-import-path')});toast(`${d.imported} entries read.`);await loadKeys();});click('key-add-btn',async()=>{await api('keys',{label:val('key-label'),value:val('key-value')});$('key-value').value='';await loadKeys();});action('keys-body',async(a,id)=>{if(a==='copy')return copyKey(id);if(confirm('Remove this key from the local manager database?')){await api(`keys/${id}`,undefined,'DELETE');await loadKeys();}});
 
-document.querySelectorAll('[data-browse]').forEach(b=>b.addEventListener('click',run(b,()=>browse(b.dataset.target,b.dataset.browse))));click('settings-save',save);click('settings-import-scanner',importScans);click('settings-library',reviewLibrary);
+document.querySelectorAll('[data-browse]').forEach(b=>b.addEventListener('click',run(b,()=>browse(b.dataset.target,b.dataset.browse))));click('settings-save',save);click('settings-import-scanner',importScans);click('settings-library',()=>reviewLibrary());
 action('modal-body',async(a,id)=>{
  if(a==='notes'){await api(`mods/${id}/notes`,{notes:val('mod-notes')});toast('Notes saved.');}
  if(a==='key'){await api(`mods/${id}/key`,{key_id:Number(val('mod-key'))||null});await detail(id);}

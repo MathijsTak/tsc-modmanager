@@ -101,6 +101,13 @@ class FeedbackTests(unittest.TestCase):
         self.assertEqual(len(backups), 1)
         self.assertEqual((self.tmp / "data" / backups[0]["backup_rel"]).read_bytes(), b"installed unique bytes")
 
+    def test_ui_settings_adopt_handler_and_modal_cancel(self):
+        js = (Path(__file__).resolve().parent.parent / "web" / "app.js").read_text(encoding="utf-8")
+        self.assertIn("click('settings-library',()=>reviewLibrary())", js)
+        self.assertNotIn("click('settings-library',reviewLibrary)", js)
+        self.assertIn("modalCancel=()=>finish('')", js)
+        self.assertIn("function closeModal()", js)
+
     def test_zip_extraction_receives_password_and_reports_encrypted_without_one(self):
         source = self.tmp / "encrypted.zip"
         with zipfile.ZipFile(source, "w") as zf:
