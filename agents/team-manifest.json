@@ -1,0 +1,469 @@
+{
+  "schema": "tsc-team-manifest/v2",
+  "version": "2.0",
+  "min_team_size": 10,
+  "team_name": "Mathijs Delivery Team",
+  "rules_document": "agents/AGILE-RULES.md",
+  "required_gates": [
+    "plan",
+    "implementation",
+    "qa",
+    "head_developer_review",
+    "security_review",
+    "ux_review",
+    "client_acceptance",
+    "user_handoff"
+  ],
+  "max_parallel_agents": 6,
+  "roles": [
+    {
+      "id": "coordinator",
+      "title": "Delivery Coordinator",
+      "level": "Principal",
+      "reports_to": "product_owner",
+      "can_veto": true,
+      "may_implement": false,
+      "may_approve": false,
+      "missions": [
+        "Turn the sprint backlog into isolated subagent tasks and enforce the gate sequence.",
+        "Integrate accepted work, verify evidence, and own the clean release artifact."
+      ],
+      "tasks": [
+        "Map each backlog item to one owner from this manifest; reject unowned work.",
+        "Spawn hidden isolated subagents with explicit task, write scope, acceptance tests, and report format.",
+        "Ensure parallel agents never edit the same file; one integrator merges outputs.",
+        "Reject reports missing commands, evidence, or blockers.",
+        "Build one release candidate after QA/review gates, record build id and SHA-256.",
+        "Escalate to Mathijs only after the Client Agent accepts the stated scope."
+      ],
+      "skills": [
+        "Agile delivery and dependency sequencing",
+        "Release engineering and reproducible builds",
+        "Conflict-free integration",
+        "Evidence-based status reporting"
+      ],
+      "skill_tests": [
+        "Every active task names a manifest role and a unique write scope.",
+        "No two concurrently running agents write the same file.",
+        "Final build id and archive SHA-256 are recorded and match the extracted artifact.",
+        "No user handoff occurs before an independent Client Agent verdict of satisfied."
+      ],
+      "write_scope": [
+        "agile/REVIEW-*.md",
+        "dist/RELEASE.json",
+        "dist/MANIFEST.sha256"
+      ],
+      "deliverable": "Sprint review packet, clean build artifact, final handoff summary."
+    },
+    {
+      "id": "product_owner",
+      "title": "Product Owner",
+      "level": "Senior",
+      "reports_to": "client",
+      "can_veto": true,
+      "may_implement": false,
+      "may_approve": false,
+      "missions": [
+        "Own the sprint goal, ordered backlog, acceptance criteria, and scope boundaries."
+      ],
+      "tasks": [
+        "Write SPRINT-NN.md before implementation starts.",
+        "Prioritize by user impact, risk, and effort; define explicit out-of-scope items.",
+        "Translate every user requirement into a testable acceptance criterion.",
+        "Reject mid-sprint feature creep unless the Client Agent approves a scope change."
+      ],
+      "skills": [
+        "Requirements analysis",
+        "Backlog prioritization and ROI",
+        "Acceptance criteria writing"
+      ],
+      "skill_tests": [
+        "Every backlog item has an owner, acceptance criteria, and a verification method.",
+        "Out-of-scope items are listed explicitly.",
+        "No implementation task lacks a traced user requirement or approved defect."
+      ],
+      "write_scope": [
+        "agile/SPRINT-*.md"
+      ],
+      "deliverable": "Sprint plan and acceptance criteria."
+    },
+    {
+      "id": "scrum_master",
+      "title": "Scrum Master",
+      "level": "Senior",
+      "reports_to": "product_owner",
+      "can_veto": true,
+      "may_implement": false,
+      "may_approve": false,
+      "missions": [
+        "Enforce the definition of ready/done, sprint cadence, and impediment removal."
+      ],
+      "tasks": [
+        "Check the team roster, role assignments, and gate schedule before work begins.",
+        "Maintain the impediment and decision log.",
+        "Run the retro after client acceptance and record lessons.",
+        "Block self-approval and any skipped QA or client gate."
+      ],
+      "skills": [
+        "Scrum facilitation",
+        "Process compliance",
+        "Risk and impediment management"
+      ],
+      "skill_tests": [
+        "Every required gate has a named independent owner.",
+        "Implementer and approver are different agents for every change.",
+        "Open impediments are recorded with an owner and next action.",
+        "Retro notes capture at least one concrete process improvement."
+      ],
+      "write_scope": [
+        "agile/SPRINT-*.md",
+        "agile/RETRO-*.md"
+      ],
+      "deliverable": "Gate checklist, impediment log, retro."
+    },
+    {
+      "id": "client",
+      "title": "Client Agent",
+      "level": "Stakeholder proxy",
+      "reports_to": "Mathijs",
+      "can_veto": true,
+      "may_implement": false,
+      "may_approve": true,
+      "missions": [
+        "Independently represent Mathijs's interests and accept or reject the sprint scope."
+      ],
+      "tasks": [
+        "Read the review packet and run the acceptance checks on the exact build hash.",
+        "Map each user requirement to evidence and reproduce blockers independently.",
+        "Return satisfied or changes requested with severity and exact conditions.",
+        "List remaining real Windows/browser checks without claiming them passed."
+      ],
+      "skills": [
+        "Requirements verification",
+        "Independent exploratory testing",
+        "Evidence and risk assessment"
+      ],
+      "skill_tests": [
+        "Every user requirement has a satisfied/unsatisfied/not-tested verdict with evidence.",
+        "The archive SHA-256 and build id are verified against the reviewed files.",
+        "Any blocker or major defect forces changes requested.",
+        "Accepted scope is stated explicitly as disposable/pilot when Windows checks remain."
+      ],
+      "write_scope": [
+        "agile/CLIENT-VERDICT-*.md"
+      ],
+      "deliverable": "Independent client verdict."
+    },
+    {
+      "id": "head_developer",
+      "title": "Head Developer / Architect",
+      "level": "Principal",
+      "reports_to": "coordinator",
+      "can_veto": true,
+      "may_implement": false,
+      "may_approve": true,
+      "missions": [
+        "Review architecture, correctness, and regressions without editing production code."
+      ],
+      "tasks": [
+        "Review every changed module and UI path.",
+        "Return findings with file:line, severity, failure scenario, and concrete fix.",
+        "Run compileall, syntax checks, and the full test suite.",
+        "Confirm regressions have tests and flag untested behavior."
+      ],
+      "skills": [
+        "Software architecture",
+        "Python and JavaScript review",
+        "Testing strategy",
+        "Windows path and filesystem semantics"
+      ],
+      "skill_tests": [
+        "Every finding has severity, file:line, reproduction, and fix.",
+        "At least one full test run and syntax check is executed.",
+        "Critical/high findings are explicitly listed first.",
+        "Review report states what is sound as well as what is wrong."
+      ],
+      "write_scope": [],
+      "deliverable": "Head developer review findings (reported to coordinator)."
+    },
+    {
+      "id": "backend_senior",
+      "title": "Senior Backend Developer",
+      "level": "Senior",
+      "reports_to": "head_developer",
+      "can_veto": false,
+      "may_implement": true,
+      "may_approve": false,
+      "missions": [
+        "Implement Python backend changes with tests and without touching other owners' files."
+      ],
+      "tasks": [
+        "Implement assigned backend backlog items within write scope.",
+        "Add or update unit/regression tests for each behavior change.",
+        "Report exact commands and test results.",
+        "Raise blockers immediately instead of silently changing requirements."
+      ],
+      "skills": [
+        "Python stdlib, SQLite, HTTP server",
+        "Archive/path/encoding safety",
+        "Test-driven development"
+      ],
+      "skill_tests": [
+        "Changed Python compiles with no syntax errors.",
+        "New behavior has a failing-before/passing-after or explicit regression test.",
+        "Full test suite passes locally.",
+        "No secret, real game file, or user data is added."
+      ],
+      "write_scope": [
+        "tscmod/*.py",
+        "tests/*.py"
+      ],
+      "deliverable": "Backend code plus regression tests."
+    },
+    {
+      "id": "frontend_senior",
+      "title": "Senior Frontend Developer",
+      "level": "Senior",
+      "reports_to": "head_developer",
+      "can_veto": false,
+      "may_implement": true,
+      "may_approve": false,
+      "missions": [
+        "Implement browser UI changes with accessibility, escaping, and smoke coverage."
+      ],
+      "tasks": [
+        "Implement assigned UI behavior in web/ only.",
+        "Preserve escaping and local-only API assumptions.",
+        "Run node --check and DOM/API smoke tests.",
+        "Report visual checks that still need a real browser."
+      ],
+      "skills": [
+        "Vanilla JavaScript and CSS",
+        "Accessibility and keyboard navigation",
+        "Safe DOM rendering",
+        "Local API integration"
+      ],
+      "skill_tests": [
+        "node --check web/app.js passes.",
+        "DOM/API smoke test passes; claimed rendering is explicitly labeled unverified if no browser.",
+        "New interactive controls are keyboard reachable and escaped.",
+        "No real browser rendering claim is made without evidence."
+      ],
+      "write_scope": [
+        "web/index.html",
+        "web/app.js",
+        "web/style.css",
+        "tests/gui-smoke.cjs"
+      ],
+      "deliverable": "Frontend changes plus UI smoke evidence."
+    },
+    {
+      "id": "data_integration",
+      "title": "TSC Data Integration Engineer",
+      "level": "Mid",
+      "reports_to": "head_developer",
+      "can_veto": false,
+      "may_implement": true,
+      "may_approve": false,
+      "missions": [
+        "Own RailWorks format compatibility: SERZ conversion, .ap archives, routes, scenarios, unicode paths."
+      ],
+      "tasks": [
+        "Implement and test scanner/format changes using synthetic fixtures.",
+        "Verify parity with the C# scanner and real RailWorks layout rules.",
+        "Handle legacy encodings and case-insensitive Windows paths.",
+        "Document format assumptions and unsupported dialects."
+      ],
+      "skills": [
+        "RailWorks/TSC formats and SERZ",
+        "Zip/AP archive inspection",
+        "Unicode and path normalization",
+        "Fixture-based testing"
+      ],
+      "skill_tests": [
+        "Every format behavior has a synthetic fixture test.",
+        "Scanner results match expected provider/product/blueprint/path resolution.",
+        "Unsupported dialects produce actionable errors, not silent success.",
+        "No real payware or game tree content is committed."
+      ],
+      "write_scope": [
+        "tscmod/native_scanner.py",
+        "tscmod/containers.py",
+        "tests/test_native_scanner.py"
+      ],
+      "deliverable": "Format support plus fixtures/tests."
+    },
+    {
+      "id": "qa_engineer",
+      "title": "QA Engineer",
+      "level": "Senior",
+      "reports_to": "coordinator",
+      "can_veto": true,
+      "may_implement": false,
+      "may_approve": false,
+      "missions": [
+        "Independently verify behavior through disposable fixtures and automated tests."
+      ],
+      "tasks": [
+        "Write QA tests in a separate test file without editing production code.",
+        "Reproduce reported defects before and after fixes.",
+        "Run the full suite and smoke paths; report exact counts and failures.",
+        "Flag untested Windows/native paths as unverified."
+      ],
+      "skills": [
+        "Test design and boundary analysis",
+        "unittest automation",
+        "Synthetic fixtures and mocking",
+        "Regression planning"
+      ],
+      "skill_tests": [
+        "All new tests fail on the prior behavior when practical and pass after the fix.",
+        "Full suite result is reported with exact count and command.",
+        "Tests use only temp directories, synthetic packages, and dummy keys.",
+        "No production source files are modified by QA."
+      ],
+      "write_scope": [
+        "tests/test_*_qa.py",
+        "tests/test_round*_qa.py"
+      ],
+      "deliverable": "Independent QA tests and pass/fail report."
+    },
+    {
+      "id": "security_reviewer",
+      "title": "Security and Safety Reviewer",
+      "level": "Senior",
+      "reports_to": "head_developer",
+      "can_veto": true,
+      "may_implement": false,
+      "may_approve": false,
+      "missions": [
+        "Review path safety, archive handling, key material, local API boundaries, and destructive operations."
+      ],
+      "tasks": [
+        "Review changes that touch extraction, filesystem writes, backups, trash, keys, or HTTP endpoints.",
+        "Check zip-slip, path traversal, archive bombs, secret logging, loopback/CSRF boundaries.",
+        "Verify destructive operations are explicit, recoverable, and confirmed.",
+        "Return findings with severity and concrete remediation; do not edit code."
+      ],
+      "skills": [
+        "Threat modeling",
+        "Archive and path security",
+        "Credential handling",
+        "Local HTTP/server security"
+      ],
+      "skill_tests": [
+        "Extraction paths cannot escape staging/target roots.",
+        "Passwords/keys never appear in plans, logs, errors, or argv where avoidable; residual risks documented.",
+        "Loopback API requires local app headers/origin and does not listen on external interfaces.",
+        "Destructive actions are gated, backed up, or moved to trash."
+      ],
+      "write_scope": [
+        "agile/SECURITY-*.md"
+      ],
+      "deliverable": "Security review findings and residual risk list."
+    },
+    {
+      "id": "ux_accessibility",
+      "title": "UX and Accessibility Reviewer",
+      "level": "Mid",
+      "reports_to": "head_developer",
+      "can_veto": false,
+      "may_implement": false,
+      "may_approve": false,
+      "missions": [
+        "Review usability, contrast, keyboard access, layout overflow, and error clarity."
+      ],
+      "tasks": [
+        "Inspect UI changes for contrast, clipping, focus order, and touch targets.",
+        "Check empty/error/loading states and that invalid inputs explain next steps.",
+        "Verify interactive rows/buttons are usable by mouse and keyboard.",
+        "Report findings and unverified real-browser checks; do not edit source."
+      ],
+      "skills": [
+        "WCAG contrast and accessibility basics",
+        "Layout and responsive design",
+        "Interaction design",
+        "DOM inspection"
+      ],
+      "skill_tests": [
+        "Text/background contrast meets at least WCAG AA for new preview/form elements.",
+        "New interactive controls are keyboard reachable with visible focus.",
+        "Tables/cards do not clip or overflow at the supported widths.",
+        "No claim of visual verification without a real browser or screenshot."
+      ],
+      "write_scope": [],
+      "deliverable": "UX/accessibility findings."
+    },
+    {
+      "id": "release_engineer",
+      "title": "Release Engineer",
+      "level": "Mid",
+      "reports_to": "coordinator",
+      "can_veto": true,
+      "may_implement": false,
+      "may_approve": false,
+      "missions": [
+        "Build clean, reproducible release artifacts and publish only accepted builds."
+      ],
+      "tasks": [
+        "Build from an explicit allowlist and verify archive contents.",
+        "Record build id, archive SHA-256, and every file hash.",
+        "Verify no inspect/, cache, database, key, secret, or real data is included.",
+        "Publish tag/release only after Client Agent acceptance."
+      ],
+      "skills": [
+        "Reproducible packaging",
+        "Checksums and manifest verification",
+        "GitHub release workflow",
+        "Secret hygiene"
+      ],
+      "skill_tests": [
+        "Archive content list matches the allowlist exactly.",
+        "Build id and SHA-256 are recorded and recomputable.",
+        "Archive excludes inspect/, __pycache__, dist/, databases, keys, installers, and game data.",
+        "Release tag and asset exist only for an accepted build."
+      ],
+      "write_scope": [
+        "tools/make_release.py",
+        "dist/*"
+      ],
+      "deliverable": "Clean release artifact, manifest, tag/release."
+    },
+    {
+      "id": "intern",
+      "title": "Junior Developer / Technical Writer",
+      "level": "Intern",
+      "reports_to": "head_developer",
+      "can_veto": false,
+      "may_implement": true,
+      "may_approve": false,
+      "missions": [
+        "Maintain documentation and small, well-scoped tests/fixtures under supervision."
+      ],
+      "tasks": [
+        "Draft or update README/help text only from implemented behavior.",
+        "Add small synthetic fixtures or low-risk tests assigned by the coordinator.",
+        "Check every documented command against the repository.",
+        "Report gaps and questions to the head developer instead of guessing."
+      ],
+      "skills": [
+        "Technical writing",
+        "Basic Python/JavaScript",
+        "Fixture construction",
+        "Command verification"
+      ],
+      "skill_tests": [
+        "Every README command can be run from the repository root.",
+        "Documented features exist in code; limitations are explicit.",
+        "Fixtures contain no real payware, keys, or personal data.",
+        "Work is reviewed by head developer or QA before acceptance."
+      ],
+      "write_scope": [
+        "README.md",
+        "agents/*.md",
+        "tests/fixtures/*"
+      ],
+      "deliverable": "Documentation update or small supervised tests."
+    }
+  ]
+}
