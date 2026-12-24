@@ -10,8 +10,8 @@ const banner = (text, tone='warn') => `<div class="banner banner-${tone}">${esc(
 const empty = text => `<div class="empty">${esc(text)}</div>`;
 const table = (cols, rows) => `<div class="files-scroll"><table class="data"><thead><tr>${cols.map(c=>`<th>${esc(c)}</th>`).join('')}</tr></thead><tbody>${rows.map(row=>`<tr>${row.map(c=>`<td>${c}</td>`).join('')}</tr>`).join('')}</tbody></table></div>`;
 const status = s => pill(s, ({installed:'ok',manual:'purple',partial:'warn',missing:'bad',damaged:'bad',ok:'ok',removed:'muted',matched:'accent'})[s] || 'muted');
-const titles = {dashboard:['Dashboard','Installation and dependency status'], mods:['Installed mods','Verify files, review route usage, and manage installations'], install:['Install package','Review the file plan before changing RailWorks'], routes:['Routes & dependents','Imported scans are not a guarantee that a route will run'], missing:['Missing assets','Find unresolved blueprint references in saved scans'], keys:['License keys','For use in the vendor’s installer'], updates:['Updates','Check a manifest or select a local replacement package'], settings:['Settings','Choose the local game and library folders'], activity:['Activity','Recent manager operations']};
-const state = {tab:'dashboard', plan:null, mods:[], routes:[], missing:[], keys:[], updates:[], update:null, cfg:null};
+const titles = {dashboard:['Dashboard','Installation and dependency status'], mods:['Installed mods','Verify files, review route usage, and manage installations'], install:['Install package','Review the file plan before changing RailWorks'], scanner:['Scanner','Scan RailWorks routes and scenarios from the GUI'],routes:['Routes & dependents','Imported scans are not a guarantee that a route will run'], missing:['Missing assets','Find unresolved blueprint references in saved scans'], keys:['License keys','For use in the vendor’s installer'], updates:['Updates','Check a manifest or select a local replacement package'], settings:['Settings','Choose the local game and library folders'], activity:['Activity','Recent manager operations']};
+const state = {tab:'dashboard', plan:null, mods:[], routes:[], missing:[], keys:[], updates:[], update:null, cfg:null, scanRoutes:[]};
 function toast(text, kind='ok') {const node=document.createElement('div'); node.className=`toast ${kind}`; node.setAttribute('role','status'); node.textContent=text; $('toasts').append(node); setTimeout(()=>node.remove(),6500);}
 async function api(path, body, method=body===undefined?'GET':'POST') {
   const opts={method,headers:{'X-TSC-Local':'1'}};
@@ -28,18 +28,18 @@ function rows(id, emptyId, data, render){$(id).innerHTML=data.map(render).join('
 function activity(items){return items.map(x=>`<tr><td>${esc(x.ts)}</td><td>${pill(x.level,x.level==='warn'?'warn':'muted')}</td><td>${esc(x.action)}</td><td>${esc(x.detail)}</td></tr>`).join('');}
 async function refresh(){
   const d=await api('state'); const s=d.summary; state.cfg=d.config;
-  const root=$('root-pill'); root.className=`pill pill-${s.root_available?'ok':'warn'}`;root.textContent=s.root_available?'RailWorks selected':'RailWorks not set';root.title=s.root;
+  const root=$('root-pill'),rs=s.root_status||{};root.className=`pill pill-${rs.valid?'ok':'warn'}`;root.textContent=rs.valid?`RailWorks: ${String(s.root).split(/[\\/]/).filter(Boolean).pop()||'selected'}`:rs.configured?'RailWorks path invalid':'RailWorks not set';root.title=(rs.message||'')+(s.root?`\n${s.root}`:'');
   $('scanner-pill').textContent=`Scanner: ${fmt(s.scanner_scans)} saved scans`;
   for(const [id,n] of [['missing',s.missing_assets],['updates',s.updates_available]]){const el=$(`nav-${id}-badge`);el.textContent=n;el.classList.toggle('hidden',!n);}
   $('stat-cards').innerHTML=[['Tracked mods',s.mods],['Tracked files',s.tracked_files],['Routes scanned',s.routes],['Missing assets',s.missing_assets,s.missing_assets?'bad':''],['Updates',s.updates_available]].map(([l,n,c=''])=>`<div class="stat ${c}"><div class="stat-label">${l}</div><div class="stat-value">${fmt(n)}</div></div>`).join('');
   $('dash-activity').innerHTML=d.activity.length?`<table class="data"><tbody>${activity(d.activity.slice(0,6))}</tbody></table>`:empty('No activity yet.');
   $('broken-routes-count').textContent=`${s.routes_broken} with missing assets`;
-  $('broken-routes').innerHTML=s.scanner_scans?(s.routes_broken?'<p>Open Routes to review missing dependencies.</p>':empty('No missing assets in the imported scans.')):empty('Import scanner results to check references.');
+  $('broken-routes').innerHTML=s.scanner_scans?(s.routes_broken?'<p>Open Routes to review missing dependencies.</p>':empty('No missing assets in the saved scans.')):empty('Use the Scanner tab to scan RailWorks routes, or import scanner results in Settings.');
 }
 async function tab(name){
   state.tab=name; document.querySelectorAll('.tab').forEach(e=>e.classList.toggle('active',e.id===`tab-${name}`));document.querySelectorAll('[data-tab]').forEach(e=>e.classList.toggle('active',e.dataset.tab===name));
   [$('page-title').textContent,$('page-sub').textContent]=titles[name];
-  if(name==='mods')await loadMods(); if(name==='routes')await loadRoutes();if(name==='missing')await loadMissing();if(name==='keys')await loadKeys();if(name==='updates')await loadUpdates();if(name==='settings'){if(!state.cfg)await refresh();settings();}if(name==='activity')$('activity-body').innerHTML=activity((await api('activity')).activity);if(name==='dashboard')await refresh();
+  if(name==='mods')await loadMods(); if(name==='scanner')await loadScanner(); if(name==='routes')await loadRoutes();if(name==='missing')await loadMissing();if(name==='keys')await loadKeys();if(name==='updates')await loadUpdates();if(name==='settings'){if(!state.cfg)await refresh();settings();}if(name==='activity')$('activity-body').innerHTML=activity((await api('activity')).activity);if(name==='dashboard')await refresh();
 }
 async function browse(id,kind='file'){const d=await api('browse',{kind});if(d.path)$(id).value=d.path;}
 function renderMods(){rows('mods-body','mods-empty',search(state.mods,'mods-search',['name','provider','product','category','version','status']),m=>`<tr><td><div class="cell-main">${esc(m.name)}</div>${esc(m.version)}</td><td>${esc([m.provider,m.product].filter(Boolean).join(' / '))}</td><td>${esc(m.category)}</td><td>${status(m.status)}</td><td class="num">${fmt(m.present_files)} / ${fmt(m.tracked_files)}</td><td class="num">${fmt(m.dependents_count)}</td><td class="num">${fmt(m.missing_refs)}</td><td><div class="btn-row">${btn('Details','detail',m.id)}${m.status==='removed'?'':btn('Verify','verify',m.id)+btn('Update','update',m.id)+btn('Uninstall','remove',m.id,true)}</div></td></tr>`);}
@@ -70,7 +70,7 @@ function renderPlan(){
  <p class="muted mono">${esc(p.source)} → ${esc(state.cfg?.settings.railworks_root||'RailWorks not selected')}</p><p>${fmt(p.file_count)} mapped files · ${bytes(p.total_size)} · ${fmt(conflicts)} existing paths</p>${p.update?`<p>Update target: <b>${esc(p.update.name)}</b> (installed ${esc(p.update.installed_version||'unknown')} → ${esc(p.update.new_version||'unknown')})</p>${p.update.withdraw.length?`<details><summary>${p.update.withdraw.length} old file(s) will be withdrawn after a successful copy</summary>${table(['Withdrawn path'],p.update.withdraw.map(x=>[esc(x)]))}</details>`:''}`:''}
  ${p.warnings.map(w=>banner(w)).join('')}
  ${p.needs_run?banner('Only run an installer you trust. Use the vendor’s normal prompts for your serial. Changes to existing files, registry entries, and files outside the game tree cannot be undone by this manager.'):''}
- <div class="grid-2"><label class="field">Name<input id="p-name" value="${esc(m.name)}"></label><label class="field">Version<input id="p-version" value="${esc(u?.version||p.detected.version||m.version)}"></label>
+ <div class="grid-2 preview-meta"><label class="field">Name<input id="p-name" value="${esc(m.name)}"></label><label class="field">Version<input id="p-version" value="${esc(u?.version||p.detected.version||m.version)}"></label>
  <label class="field">Provider<input id="p-provider" value="${esc(m.provider)}"></label><label class="field">Product<input id="p-product" value="${esc(m.product)}"></label>
  <label class="field">Category<select id="p-category">${['freeware','payware'].map(c=>`<option ${c===m.category?'selected':''}>${c}</option>`).join('')}</select></label>
  <label class="field">Existing local key<select id="p-key"><option value="">None</option>${state.keys.map(k=>`<option value="${k.id}" ${k.id===m.key_id?'selected':''}>${esc(k.label)}</option>`).join('')}</select></label></div>
@@ -95,24 +95,60 @@ async function installAction(a){
  const r=d.result;state.plan=null;state.update=null;renderPlan();
  $('install-result').classList.remove('hidden');$('install-result').innerHTML=`<div class="card"><h2>${esc(r.name)}: ${esc(r.status)}</h2><p>${r.copied} copied / captured · ${r.skipped} skipped · ${r.failed.length} failures</p>${(r.warnings||[]).map(w=>banner(w)).join('')}<pre class="readme-box">${esc(r.log)}</pre></div>`;await refresh();
 }
+function rootWarning(){const rs=state.cfg?.root_status||{};return rs.valid?'':banner(rs.message||'RailWorks folder is not valid. Set it in Settings.','warn');}
 function renderRoutes(){rows('routes-body','routes-empty',search(state.routes,'routes-search',['name','route_id']),r=>`<tr><td>${btn(r.name,'route',r.route_id)}<div class="cell-sub">${esc(r.route_id)}</div></td><td>${fmt(r.scans.length)}</td><td>${fmt(r.asset_count)}</td><td>${fmt(r.missing_count)}</td><td>${r.missing_count?pill('Missing','bad'):pill('No missing found','ok')}</td></tr>`);}
-async function loadRoutes(){state.routes=(await api('routes')).routes;renderRoutes();}
+async function loadScanner(){
+  const d=await api('scanner/routes');state.scanRoutes=d.routes||[];
+  const pillEl=$('scanner-root-pill'),st=d.root_status||{};
+  pillEl.className=`pill pill-${st.valid?'ok':'warn'}`;
+  pillEl.textContent=st.valid?`RailWorks: ${String(st.path).split(/[\\/]/).filter(Boolean).pop()||'ready'}`:'RailWorks not valid';
+  pillEl.title=(st.message||'')+(st.valid?`\nserz.exe: ${d.serz_available?'found':'not found'}`:'');
+  $('scan-start').disabled=!st.valid;
+  $('scan-root-warning').innerHTML=st.valid?'':banner(st.message||'Set a valid RailWorks folder in Settings.');
+  renderScanRoutes();
+}
+function renderScanRoutes(){rows('scanner-routes-body','scanner-routes-empty',state.scanRoutes,r=>`<tr><td><input type="checkbox" class="scan-route-check" value="${esc(r.route_id)}" checked></td><td>${esc(r.name)}</td><td class="mono">${esc(r.route_id)}</td><td class="num">${fmt(r.scenarios)}</td><td>${r.last_scan?esc(r.last_scan):'Never'}${r.scanned?' '+pill('scanned','ok'):''}</td></tr>`);}
+function scanCheck(all){document.querySelectorAll('.scan-route-check').forEach(x=>x.checked=all);}
+async function startScan(){
+  try{
+    const ids=[...document.querySelectorAll('.scan-route-check:checked')].map(x=>x.value);
+    if(!ids.length)throw Error('Select at least one route to scan.');
+    const d=await api('scanner/run',{route_ids:ids,include_scenarios:$('scan-include-scenarios').checked});
+    $('scan-progress').classList.remove('hidden');$('scan-log-wrap').classList.remove('hidden');$('scan-log').textContent='';$('scan-result').innerHTML='';$('scan-progress-bar').style.width='0%';
+    let lastLabel='';
+    for(;;){
+      const {job}=await api(`scanner/jobs/${d.job_id}`),pr=job.progress||{};
+      $('scan-progress-bar').style.width=(pr.total?Math.round(100*pr.current/pr.total):0)+'%';
+      $('scan-progress-label').textContent=`${pr.label||''} (${pr.current||0}/${pr.total||0})`;
+      if(pr.label&&pr.label!==lastLabel){lastLabel=pr.label;$('scan-log').textContent+=pr.label+'\n';$('scan-log').scrollTop=$('scan-log').scrollHeight;}
+      if(job.state==='done'){
+        const r=job.result;
+        $('scan-result').innerHTML=`<div class="banner banner-ok">Scan complete: ${r.routes} route(s), ${r.scenarios} scenario(s), ${fmt(r.files)} files, ${fmt(r.references)} references${r.warning_count?`, ${r.warning_count} warning(s)`:''}.</div>`+(r.warnings?.length?`<details><summary>Warnings (${r.warning_count}${r.warning_count>r.warnings.length?`, showing first ${r.warnings.length}`:''})</summary><pre class="readme-box">${esc(r.warnings.join('\n'))}</pre></details>`:'');
+        toast('Scan complete.');await refresh();await loadScanner();return;
+      }
+      if(job.state==='error')throw Error(job.error||'Scan failed');
+      await new Promise(res=>setTimeout(res,600));
+    }
+  }catch(e){$('scan-result').innerHTML=banner(e.message,'bad');throw e;}
+}
+
+async function loadRoutes(){state.routes=(await api('routes')).routes;$('routes-empty').innerHTML=rootWarning()||'No route scans yet. Use the Scanner tab, or import a TscRouteScanner state.json in Settings.';renderRoutes();}
 async function openRoute(id){const r=await api(`routes/${encodeURIComponent(id)}`);$('route-detail').innerHTML=`<h2>${esc(r.name)}</h2><p>${fmt(r.missing_count)} missing unique paths in saved scans.</p>${table(['Asset','Scan','State','Tracked mod'],r.rows.slice(0,1000).map(x=>[esc(x.asset_path),esc(x.scope_name),status(x.state),esc(x.owner_mod_name||'—')]))}${r.rows.length>1000?`<p>First 1,000 of ${fmt(r.rows.length)} references.</p>`:''}`;}
 function renderMissing(){rows('missing-body','missing-empty',search(state.missing,'missing-search',['asset_path','provider','product','owner_mod_name']),m=>`<tr><td class="mono">${esc(m.asset_path)}</td><td>${esc([m.provider,m.product].filter(Boolean).join(' / '))}</td><td>${status(m.state)}</td><td>${m.routes.map(esc).join('<br>')}</td><td>${fmt(m.ref_count)}</td><td>${btn('Find in library','find',m.asset_path)}</td></tr>`);}
-async function loadMissing(){state.missing=(await api('missing')).missing;$('missing-empty').textContent=state.cfg&&!state.cfg.resolved?'Import scans to check for missing assets.':'No missing assets reported. Import scanner results if you haven’t yet.';renderMissing();}
+async function loadMissing(){state.missing=(await api('missing')).missing;$('missing-empty').innerHTML=rootWarning()||(state.cfg&&!state.cfg.resolved?'Import scans to check for missing assets.':'No missing assets reported. Scan RailWorks or import scanner results if you haven’t yet.');renderMissing();}
 async function loadKeys(){state.keys=(await api('keys')).keys;rows('keys-body','keys-empty',state.keys,k=>`<tr><td>${esc(k.label)}</td><td>${esc(k.section)}</td><td>••••••••</td><td>${esc(k.created_at)}</td><td>${btn('Copy','copy',k.id)}${btn('Remove','delete',k.id,true)}</td></tr>`);}
 async function copyKey(id){if(!id)throw Error('No key linked.');const d=await api(`keys/${id}`);if(navigator.clipboard)await navigator.clipboard.writeText(d.value);else{const e=document.createElement('textarea');e.value=d.value;document.body.append(e);e.select();const copied=document.execCommand('copy');e.remove();if(!copied)throw Error('Clipboard unavailable.');}toast('Key copied. Paste it into the vendor installer.');}
 async function loadUpdates(){state.updates=(await api('updates')).updates;rows('updates-body','updates-empty',state.updates,u=>`<tr><td>${esc(u.name)}</td><td>${esc(u.installed_version||'Unknown')}</td><td>${esc(u.available_version||'Different archive')}</td><td class="mono">${esc(u.url||'Choose a local file')}</td><td>${btn('Preview local file','update',u.mod_id)}</td></tr>`);}
-function settings(){const s=state.cfg.settings,r=state.cfg.resolved;let libs=[];try{libs=JSON.parse(s.library_roots);}catch{};for(const [id,v] of Object.entries({'set-root':s.railworks_root,'set-libs':libs.join('\n'),'set-7z':s.sevenzip_path,'set-scanner':r.scanner_state_path,'set-keys':s.keys_file,'set-retries':s.max_retries,'set-delay':s.retry_delay,'set-timeout':s.exe_timeout}))$(id).value=v||'';$('set-overwrite').checked=s.overwrite_on_install==='1';$('set-trash').checked=s.trash_on_uninstall==='1';$('settings-info').textContent=`Data: ${r.data_dir} · 7-Zip: ${r.sevenzip||'not detected'}`;}
-async function save(){const d=await api('settings',{railworks_root:val('set-root'),library_roots:val('set-libs'),sevenzip_path:val('set-7z'),scanner_state_path:val('set-scanner'),keys_file:val('set-keys'),max_retries:val('set-retries'),retry_delay:val('set-delay'),exe_timeout:val('set-timeout'),overwrite_on_install:$('set-overwrite').checked?'1':'0',trash_on_uninstall:$('set-trash').checked?'1':'0'}); toast(d.warnings.join(' · ')||'Settings saved.',d.warnings.length?'err':'ok');await refresh();}
+function settings(){const s=state.cfg.settings,r=state.cfg.resolved;const rs=state.cfg.root_status||{};const st=$('set-root-status');if(st){st.className='small root-status '+(rs.valid?'ok':'bad');st.textContent=(rs.message||'')+(rs.path?' — '+rs.path:'');}let libs=[];try{libs=JSON.parse(s.library_roots);}catch{};for(const [id,v] of Object.entries({'set-root':s.railworks_root,'set-libs':libs.join('\n'),'set-7z':s.sevenzip_path,'set-scanner':r.scanner_state_path,'set-keys':s.keys_file,'set-retries':s.max_retries,'set-delay':s.retry_delay,'set-timeout':s.exe_timeout}))$(id).value=v||'';$('set-overwrite').checked=s.overwrite_on_install==='1';$('set-trash').checked=s.trash_on_uninstall==='1';$('settings-info').textContent=`Data: ${r.data_dir} · 7-Zip: ${r.sevenzip||'not detected'}`;}
+async function save(){const d=await api('settings',{railworks_root:val('set-root'),library_roots:val('set-libs'),sevenzip_path:val('set-7z'),scanner_state_path:val('set-scanner'),keys_file:val('set-keys'),max_retries:val('set-retries'),retry_delay:val('set-delay'),exe_timeout:val('set-timeout'),overwrite_on_install:$('set-overwrite').checked?'1':'0',trash_on_uninstall:$('set-trash').checked?'1':'0'});state.cfg=d.config;settings();toast(d.warnings.length?d.warnings.join(' · '):'Settings saved.',d.warnings.length?'err':'ok');await refresh();}
 async function importScans(){const d=await api('scanner/import',{path:val('set-scanner')});toast(`${d.scans} scans and ${d.assets} asset rows imported.`);await refresh();}
 async function reviewLibrary(){const {result:r}=await api('library/scan',{adopt:false});if(r.error)throw Error([...(r.warnings||[]),r.error].join(' '));modal('Review existing library matches',`<p>Only matching file contents are evidence of a match. This does not prove exclusive ownership of existing game files.</p>${(r.warnings||[]).map(w=>banner(w)).join('')}${table(['Folder','Status','Files matched'],r.items.map(x=>[esc(x.folder),status(x.status),fmt(x.found_files)]))}${r.items.some(x=>x.status==='found')?btn('Register matching mods','adopt',''):''}`);}
 $('nav').addEventListener('click',e=>{const b=e.target.closest('[data-tab]');if(b)void run(b,()=>tab(b.dataset.tab))();});
-document.querySelectorAll('[data-quick]').forEach(b=>b.addEventListener('click',run(b,async()=>{const n=b.dataset.quick;if(n==='scanner'||n==='library'){await tab('settings');if(n==='library')await reviewLibrary();}else await tab(n);})));
+document.querySelectorAll('[data-quick]').forEach(b=>b.addEventListener('click',run(b,async()=>{const n=b.dataset.quick;if(n==='library'){await tab('settings');await reviewLibrary();}else await tab(n);})));
 click('refresh-all',async()=>{await refresh();if(state.tab!=='dashboard')await tab(state.tab);});click('modal-close',shut);$('modal').addEventListener('click',e=>{if(e.target===$('modal'))shut();});document.addEventListener('keydown',e=>{if(e.key==='Escape')shut();});
 click('mods-refresh',loadMods);$('mods-search').addEventListener('input',renderMods);$('mods-show-removed').addEventListener('change',run(null,loadMods));action('mods-body',modAction);
 click('install-browse',()=>browse('install-source'));click('install-analyze',preview);action('install-plan',installAction);
-click('routes-refresh',loadRoutes);$('routes-search').addEventListener('input',renderRoutes);action('routes-body',(_,id)=>openRoute(id));
+click('routes-refresh',loadRoutes);click('scan-start',startScan);click('scan-select-all',()=>scanCheck(true));click('scan-select-none',()=>scanCheck(false));$('routes-search').addEventListener('input',renderRoutes);action('routes-body',(_,id)=>openRoute(id));
 click('missing-refresh',loadMissing);$('missing-search').addEventListener('input',renderMissing);action('missing-body',async(_,id)=>{const d=await api('library/provide',{asset_path:id});modal('Library matches',(d.warnings?.length?`<div class="banner banner-warn">${d.warnings.map(esc).join('<br>')}</div>`:'')+(d.providers.length?table(['Source','Archive member'],d.providers.map(p=>[esc(p.path),esc(p.entry||'—')])):empty('No matching file found in the configured library.')));});
 click('keys-import-browse',()=>browse('keys-import-path'));click('keys-import-btn',async()=>{const d=await api('keys/import',{path:val('keys-import-path')});toast(`${d.imported} entries read.`);await loadKeys();});click('key-add-btn',async()=>{await api('keys',{label:val('key-label'),value:val('key-value')});$('key-value').value='';await loadKeys();});action('keys-body',async(a,id)=>{if(a==='copy')return copyKey(id);if(confirm('Remove this key from the local manager database?')){await api(`keys/${id}`,undefined,'DELETE');await loadKeys();}});
 click('updates-browse',()=>browse('updates-manifest'));click('updates-check',async()=>{const d=await api('updates/check',{manifest_path:val('updates-manifest')});toast(`${d.available.length} updates flagged.${d.warnings.length?' '+d.warnings.join(' '):''}`);await loadUpdates();await refresh();});action('updates-body',async(_,id)=>{const u=state.updates.find(u=>u.mod_id===Number(id));await beginUpdate(id,{version:u?.available_version,sha256:u?.sha256});});

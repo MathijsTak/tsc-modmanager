@@ -240,7 +240,13 @@ class ArchiveIndex:
 
 
 def _root_available(root: str) -> bool:
-    return bool(root) and Path(root).is_dir()
+    if not root:
+        return False
+    try:
+        path = Path(root)
+        return path.is_dir() and ((path / "Assets").is_dir() or (path / "Content" / "Routes").is_dir())
+    except OSError:
+        return False
 
 
 def file_present(root: str, rel_path: str, archive_index: ArchiveIndex | None) -> bool:

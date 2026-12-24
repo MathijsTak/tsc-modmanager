@@ -20,6 +20,7 @@
       <button class="nav-item active" data-tab="dashboard"><span>◈</span> Dashboard</button>
       <button class="nav-item" data-tab="mods"><span>▤</span> Installed mods</button>
       <button class="nav-item" data-tab="install"><span>＋</span> Install package</button>
+      <button class="nav-item" data-tab="scanner"><span>⌕</span> Scanner</button>
       <button class="nav-item" data-tab="routes"><span>⌖</span> Routes &amp; dependents</button>
       <button class="nav-item" data-tab="missing"><span>⚠</span> Missing assets <span id="nav-missing-badge" class="nav-badge hidden">0</span></button>
       <button class="nav-item" data-tab="keys"><span>🔑</span> License keys</button>
@@ -53,7 +54,7 @@
           </div>
           <div class="quick-grid">
             <button class="quick" data-quick="install"><b>Install a package</b><span>.zip · .rwp · .rdp · .exe · folder</span></button>
-            <button class="quick" data-quick="scanner"><b>Import scanner results</b><span>Read TscRouteScanner state.json</span></button>
+            <button class="quick" data-quick="scanner"><b>Scan RailWorks</b><span>Built-in route &amp; scenario scanner</span></button>
             <button class="quick" data-quick="library"><b>Adopt library mods</b><span>Track already installed payware/freeware</span></button>
             <button class="quick" data-quick="missing"><b>Review missing assets</b><span>See which routes are broken</span></button>
           </div>
@@ -112,6 +113,36 @@
       <div id="install-result" class="hidden"></div>
     </section>
 
+    <section id="tab-scanner" class="tab">
+      <div class="card">
+        <div class="card-head">
+          <h2>Scan RailWorks routes &amp; scenarios</h2>
+          <span id="scanner-root-pill" class="pill pill-muted">RailWorks: —</span>
+        </div>
+        <p class="muted small">Reads the .bin files in your RailWorks routes, converts them with <code>serz.exe</code> from the RailWorks folder, and records Provider/Product/Blueprint references. Route scans, individual scenario scans and the all-scenarios aggregate are stored locally. Nothing in the game folder is changed.</p>
+        <div class="toolbar">
+          <label class="check"><input type="checkbox" id="scan-include-scenarios" checked> Include scenarios and all-scenarios aggregate</label>
+          <button class="btn btn-small" id="scan-select-all">Select all</button>
+          <button class="btn btn-small" id="scan-select-none">Select none</button>
+          <button class="btn btn-primary" id="scan-start">Start scan</button>
+        </div>
+        <div id="scan-progress" class="hidden">
+          <div class="progress"><div id="scan-progress-bar"></div></div>
+          <p id="scan-progress-label" class="muted small"></p>
+        </div>
+        <div id="scan-root-warning"></div>
+        <div id="scan-result"></div>
+        <div id="scan-log-wrap" class="hidden"><pre id="scan-log" class="readme-box"></pre></div>
+      </div>
+      <div class="card table-card">
+        <table class="data">
+          <thead><tr><th style="width:32px"></th><th>Route</th><th>Route ID</th><th class="num">Scenarios</th><th>Last scan</th></tr></thead>
+          <tbody id="scanner-routes-body"></tbody>
+        </table>
+        <div id="scanner-routes-empty" class="empty hidden">No routes found. Check the RailWorks folder in Settings.</div>
+      </div>
+    </section>
+
     <section id="tab-routes" class="tab">
       <div class="toolbar">
         <input id="routes-search" type="search" placeholder="Filter routes…">
@@ -123,7 +154,7 @@
             <thead><tr><th>Route</th><th class="num">Scans</th><th class="num">Assets</th><th class="num">Missing</th><th>Status</th></tr></thead>
             <tbody id="routes-body"></tbody>
           </table>
-          <div id="routes-empty" class="empty hidden">No route scans imported yet. Run the scanner in TscRouteScanner, then import its state.json.</div>
+          <div id="routes-empty" class="empty hidden">No route scans yet. Use the Scanner tab, or import a TscRouteScanner state.json in Settings.</div>
         </div>
         <div class="card" id="route-detail">
           <div class="empty">Select a route to see its asset references, owning mods and missing dependencies.</div>
@@ -214,6 +245,7 @@
           <div class="card-head"><h2>Paths</h2></div>
           <label class="field">RailWorks folder
             <div class="row"><input id="set-root" type="text"><button class="btn" data-browse="dir" data-target="set-root">Browse…</button></div>
+            <span id="set-root-status" class="small"></span>
           </label>
           <label class="field">Library roots — one folder per line (parent containing payware/ and freeware/, or one folder of mods)
             <textarea id="set-libs" rows="4" placeholder="C:\TSC\Mods&#10;D:\TSC\payware"></textarea>

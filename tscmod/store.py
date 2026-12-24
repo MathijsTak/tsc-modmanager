@@ -344,6 +344,28 @@ class Store:
             for scan in scans:
                 self._replace_scan(scan, conn)
 
+    def replace_scan(self, scan: dict) -> int:
+        with self.transaction() as conn:
+            return self._replace_scan(scan, conn)
+
+    def replace_route_scans(self, route_id: str, scans: list[dict]) -> None:
+        with self.transaction() as conn:
+            rows = [r["id"] for r in conn.execute("SELECT id, route_id FROM scans")
+                    if str(r["route_id"]).casefold() == route_id.casefold()]
+            for scan_id in rows:
+                conn.execute("DELETE FROM scan_assets WHERE scan_id=?", (scan_id,))
+                conn.execute("DELETE FROM scans WHERE id=?", (scan_id,))
+            for scan in scans:
+                self._replace_scan(scan, conn)
+
+    def delete_scans_for_route(self, route_id: str) -> None:
+        with self.transaction() as conn:
+            rows = [r["id"] for r in conn.execute("SELECT id, route_id FROM scans")
+                    if str(r["route_id"]).casefold() == route_id.casefold()]
+            for scan_id in rows:
+                conn.execute("DELETE FROM scan_assets WHERE scan_id=?", (scan_id,))
+                conn.execute("DELETE FROM scans WHERE id=?", (scan_id,))
+
     def clear_scans(self) -> None:
         with self.transaction() as conn:
             conn.execute("DELETE FROM scan_assets")

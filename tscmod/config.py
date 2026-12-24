@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import stat
 import sys
 from pathlib import Path
 
@@ -95,14 +96,89 @@ def _steam_railworks_candidates() -> list[Path]:
     return candidates
 
 
+def inspect_railworks(root: str) -> dict:
+    """Describe whether a path looks like a usable Train Simulator root."""
+    result = {
+        "configured": bool(str(root or "").strip()),
+        "path": str(root or ""),
+        "exists": False,
+        "is_dir": False,
+        "has_assets": False,
+        "has_content": False,
+        "has_serz": False,
+        "valid": False,
+        "message": "No RailWorks folder saved yet.",
+    }
+    if not result["configured"]:
+        return result
+    path = Path(result["path"])
+    try:
+        mode = path.stat().st_mode
+        result["exists"] = True
+        result["is_dir"] = stat.S_ISDIR(mode)
+    except PermissionError as exc:
+        result["message"] = f"RailWorks folder is not accessible (permission denied): {exc}"
+        return result
+    except OSError as exc:
+        result["message"] = f"RailWorks folder does not exist or the drive/share is offline: {exc}"
+        return result
+    if not result["is_dir"]:
+        result["message"] = "The selected path is a file, not a folder. Choose the RailWorks folder itself."
+        return result
+    try:
+        names = {entry.name.casefold(): entry for entry in path.iterdir()}
+    except OSError as exc:
+        result["message"] = f"Cannot list the RailWorks folder: {exc}"
+        return result
+    result["has_assets"] = "assets" in names and names["assets"].is_dir()
+    content = names.get("content")
+    result["has_content"] = bool(content and content.is_dir() and (content / "Routes").is_dir())
+    serz = names.get("serz.exe")
+    result["has_serz"] = bool(serz and serz.is_file())
+    result["valid"] = result["has_assets"] or result["has_content"]
+    if result["valid"]:
+        bits = []
+        if result["has_assets"]:
+            bits.append("Assets")
+        if result["has_content"]:
+            bits.append("Content/Routes")
+        result["message"] = "Valid RailWorks folder (" + ", ".join(bits) + " found)" + (
+            "; serz.exe available" if result["has_serz"] else
+            "; serz.exe not found (only XML-like .bin files can be scanned)"
+        )
+    else:
+        result["message"] = (
+            "Folder exists, but neither Assets nor Content/Routes was found. "
+            "Choose the RailWorks folder itself (the one containing Assets and Content)."
+        )
+    return result
+
+
+def resolve_railworks_root(value: str) -> str:
+    """Accept the RailWorks folder, or a parent folder that directly contains it."""
+    text = str(value or "").strip().strip('"')
+    if not text:
+        return ""
+    path = Path(text)
+    if inspect_railworks(text)["valid"]:
+        return str(path)
+    try:
+        child = path / "RailWorks"
+        if inspect_railworks(str(child))["valid"]:
+            return str(child)
+    except OSError:
+        pass
+    return str(path)
+
+
 def detect_railworks(store) -> tuple[str, str]:
     """Return (path, reason). Never raises."""
     configured = store.get_setting("railworks_root", "")
-    if configured and Path(configured).is_dir():
+    if configured and inspect_railworks(configured)["valid"]:
         return configured, "configured"
     for candidate in _steam_railworks_candidates():
         try:
-            if candidate.is_dir():
+            if inspect_railworks(str(candidate))["valid"]:
                 return str(candidate), "detected"
         except OSError:
             continue

@@ -9,14 +9,15 @@ import time
 import threading
 import traceback
 import urllib.parse
+import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from . import config, keys as keys_mod, library, scanner, updates
+from . import config, keys as keys_mod, library, native_scanner, scanner, updates
 from .installer import analyze, commit, discard_plan, sha256_file, uninstall, verify_mod
 from .store import Store
 
-APP_VERSION = "0.1.0"
+APP_VERSION = "0.2.0"
 WEB_DIR = Path(__file__).resolve().parent.parent / "web"
 SETTINGS_KEYS = {
     "railworks_root", "library_roots", "max_retries", "retry_delay",
@@ -45,6 +46,7 @@ def _summary(store, overview: dict | None = None) -> dict:
     overview = overview or scanner.build_overview(store, root)
     active_mods = [m for m in overview["mods"] if m["status"] not in ("removed", "uninstalled")]
     updates_list = store.list_updates()
+    root_status = config.inspect_railworks(root)
     return {
         "mods": len(active_mods),
         "mods_partial": sum(1 for m in active_mods if m["status"] == "partial"),
@@ -57,16 +59,19 @@ def _summary(store, overview: dict | None = None) -> dict:
         "asset_references": overview["asset_count"],
         "archive_warnings": overview["archive_warnings"],
         "root": root,
-        "root_available": overview["root_available"],
+        "root_available": root_status["valid"],
+        "root_status": root_status,
     }
 
 
 def _settings_public(store) -> dict:
     settings = store.all_settings()
     sevenzip = config.find_sevenzip(store)
+    root_status = config.inspect_railworks(settings.get("railworks_root", ""))
     scanner_path = settings.get("scanner_state_path") or config.default_scanner_state_path()
     return {
         "settings": settings,
+        "root_status": root_status,
         "resolved": {
             "sevenzip": sevenzip or "",
             "scanner_state_path": scanner_path,
@@ -150,6 +155,8 @@ def _browse_dialog(kind: str) -> str:
                 title="Select mod package",
                 filetypes=[
                     ("TSC packages", "*.zip *.rwp *.rdp *.rpk *.exe *.7z *.rar"),
+                    ("JSON manifest", "*.json"),
+                    ("Text key files", "*.txt *.ini *.cfg *.keys"),
                     ("All files", "*.*"),
                 ],
             )
@@ -157,6 +164,71 @@ def _browse_dialog(kind: str) -> str:
         return path or ""
     except Exception as exc:
         raise ApiError(f"Could not open the file dialog: {exc}", 500)
+
+
+def _job_snapshot(job: dict) -> dict:
+    snapshot = dict(job)
+    snapshot["progress"] = dict(job.get("progress") or {})
+    if snapshot.get("result"):
+        snapshot["result"] = dict(snapshot["result"])
+    return snapshot
+
+
+def _start_scan_job(server, root: str, route_ids, include_scenarios: bool) -> str:
+    with server.jobs_lock:
+        running = [j for j in server.jobs.values() if j.get("state") == "running"]
+        if running:
+            raise ApiError("A scan is already running. Wait for it to finish.", 409)
+        job_id = uuid.uuid4().hex[:12]
+        job = {
+            "id": job_id,
+            "state": "running",
+            "progress": {"current": 0, "total": 0, "label": "Starting scanner…"},
+            "result": None,
+            "error": None,
+            "started_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+            "updated_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+        }
+        server.jobs[job_id] = job
+        # Keep only recent completed jobs.
+        finished = sorted(
+            (j for j in server.jobs.values() if j.get("state") != "running"),
+            key=lambda j: j.get("started_at", ""),
+        )
+        for old in finished[:-20]:
+            server.jobs.pop(old["id"], None)
+
+    def set_job(**values):
+        with server.jobs_lock:
+            job.update(values)
+            job["updated_at"] = time.strftime("%Y-%m-%dT%H:%M:%S")
+
+    def progress(current, total, label):
+        with server.jobs_lock:
+            job["progress"] = {"current": current, "total": total, "label": label}
+            job["updated_at"] = time.strftime("%Y-%m-%dT%H:%M:%S")
+
+    def worker():
+        store = None
+        try:
+            store = Store(server.db_path)
+            result = native_scanner.scan_routes(
+                store, root, route_ids, include_scenarios=include_scenarios, progress=progress,
+            )
+            set_job(state="done", result=result, progress={
+                "current": result["routes"] + result["scenarios"],
+                "total": result["routes"] + result["scenarios"],
+                "label": "Scan complete",
+            })
+        except Exception as exc:  # report to the UI instead of killing the server thread
+            traceback.print_exc()
+            set_job(state="error", error=str(exc))
+        finally:
+            if store is not None:
+                store.close()
+
+    threading.Thread(target=worker, name=f"tsc-scan-{job_id}", daemon=True).start()
+    return job_id
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -295,6 +367,33 @@ class Handler(BaseHTTPRequestHandler):
                 return {"ok": True, **scanner.route_detail(store, route_id)}
             if path == "/api/missing":
                 return {"ok": True, "missing": scanner.build_overview(store)["missing"]}
+            if path == "/api/scanner/routes":
+                root = store.get_setting("railworks_root", "")
+                status = config.inspect_railworks(root)
+                routes_out = []
+                if status["valid"]:
+                    scans = store.list_scans()
+                    for route in native_scanner.list_routes(root):
+                        route_scans = [s for s in scans if s["route_id"].casefold() == route.route_id.casefold()]
+                        routes_out.append({
+                            "route_id": route.route_id,
+                            "name": route.name,
+                            "scenarios": route.scenarios,
+                            "scanned": bool(route_scans),
+                            "scan_count": len(route_scans),
+                            "last_scan": max((s["scanned_at"] for s in route_scans), default=""),
+                        })
+                return {
+                    "ok": True, "root_status": status, "routes": routes_out,
+                    "serz_available": bool(native_scanner.find_serz(root)) if status["valid"] else False,
+                }
+            if path.startswith("/api/scanner/jobs/"):
+                job_id = path.rsplit("/", 1)[1]
+                with self.server.jobs_lock:
+                    job = self.server.jobs.get(job_id)
+                    if job is None:
+                        raise ApiError("Scan job not found", 404)
+                    return {"ok": True, "job": _job_snapshot(job)}
             if path == "/api/keys":
                 return {"ok": True, "keys": [{k: v for k, v in row.items() if k != "value"} for row in store.list_keys()]}
             if path.startswith("/api/keys/"):
@@ -383,6 +482,23 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/keys/import":
                 result = keys_mod.import_key_file(store, str(body.get("path") or ""))
                 return {"ok": True, **result}
+            if path == "/api/scanner/run":
+                root = store.get_setting("railworks_root", "")
+                status = config.inspect_railworks(root)
+                if not status["valid"]:
+                    raise ApiError("RailWorks folder is not valid yet: " + status["message"])
+                route_ids = body.get("route_ids")
+                if route_ids is not None:
+                    if not isinstance(route_ids, list):
+                        raise ApiError("route_ids must be a list")
+                    route_ids = [str(r).strip() for r in route_ids if str(r).strip()]
+                    if not route_ids:
+                        raise ApiError("Select at least one route, or omit route_ids to scan all routes.")
+                raw_include = body.get("include_scenarios", True)
+                if not isinstance(raw_include, bool):
+                    raise ApiError("include_scenarios must be true or false")
+                job_id = _start_scan_job(self.server, root, route_ids, raw_include)
+                return {"ok": True, "job_id": job_id}
             if path == "/api/scanner/import":
                 path_value = str(body.get("path") or store.get_setting("scanner_state_path", "") or config.default_scanner_state_path())
                 result = scanner.import_scanner_state(store, path_value)
@@ -390,12 +506,18 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/settings":
                 warnings: list[str] = []
                 if "railworks_root" in body:
-                    new = str(body["railworks_root"]).strip().strip('"')
+                    with self.server.jobs_lock:
+                        if any(j.get("state") == "running" for j in self.server.jobs.values()):
+                            raise ApiError("A scan is running. Wait for it to finish before changing RailWorks.", 409)
+                    new = config.resolve_railworks_root(str(body["railworks_root"]))
                     old = store.get_setting("railworks_root", "")
                     if old and os.path.normcase(os.path.abspath(old)) != os.path.normcase(os.path.abspath(new)):
                         if store.list_mods() or store.list_scans():
-                            raise ApiError("This database is tied to the current RailWorks folder. Use --data for another installation.")
-                    body["railworks_root"] = new
+                            warnings.append(
+                                "RailWorks folder changed while mods/scans are recorded. "
+                                "Tracked paths are relative to the new folder; verify each mod."
+                            )
+                    body["railworks_root"] = str(Path(new)) if new else ""
                 for key, value in body.items():
                     if key not in SETTINGS_KEYS:
                         continue
@@ -405,12 +527,18 @@ class Handler(BaseHTTPRequestHandler):
                             if not Path(root).is_dir():
                                 warnings.append(f"Library root does not exist: {root}")
                         store.set_setting(key, json.dumps(roots, ensure_ascii=False))
+                    elif key in ("max_retries", "retry_delay", "exe_timeout"):
+                        try:
+                            number = int(value)
+                        except (TypeError, ValueError):
+                            raise ApiError(f"{key} must be a whole number")
+                        store.set_setting(key, str(number))
                     else:
                         store.set_setting(key, str(value))
                 if "railworks_root" in body:
-                    new_root = str(body["railworks_root"]).strip().strip('"')
-                    if new_root and not (Path(new_root) / "Assets").is_dir():
-                        warnings.append("The RailWorks root has no Assets folder — is it the right path?")
+                    status = config.inspect_railworks(store.get_setting("railworks_root", ""))
+                    if not status["valid"]:
+                        warnings.append(status["message"])
                     scanner.ArchiveIndex.invalidate()
                 store.log("settings.update", ", ".join(sorted(k for k in body if k in SETTINGS_KEYS)))
                 return {"ok": True, "warnings": warnings, "config": _settings_public(store)}
@@ -446,6 +574,8 @@ class ModManagerServer(ThreadingHTTPServer):
         super().__init__(address, Handler)
         self.db_path = db_path
         self.operation_lock = threading.RLock()
+        self.jobs: dict[str, dict] = {}
+        self.jobs_lock = threading.RLock()
 
 
 def serve(port: int = 8765, host: str = "127.0.0.1", db_path: str | None = None) -> ModManagerServer:

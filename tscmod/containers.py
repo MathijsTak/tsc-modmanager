@@ -235,6 +235,11 @@ def decode_text(data: bytes) -> str:
         return data[2:].decode("utf-16-le", errors="replace")
     if data[:2] == b"\xfe\xff":
         return data[2:].decode("utf-16-be", errors="replace")
+    # BOM-less UTF-16 (SERZ output and older Windows tools).
+    if len(data) >= 4 and data[1] == 0 and data[3] == 0:
+        return data.decode("utf-16-le", errors="replace")
+    if len(data) >= 4 and data[0] == 0 and data[2] == 0:
+        return data.decode("utf-16-be", errors="replace")
     for encoding in ("utf-8", "cp1252", "latin-1"):
         try:
             return data.decode(encoding)

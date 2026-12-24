@@ -5,7 +5,7 @@ import hashlib, json, zipfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 INCLUDE = ["app.py", "TSC-ModManager.bat", "README.md", "TEAM.md"]
 INCLUDE += [p.relative_to(ROOT).as_posix() for p in sorted((ROOT / "tscmod").glob("*.py"))]
 INCLUDE += [f"web/{n}" for n in ("index.html", "app.js", "style.css")]

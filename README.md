@@ -14,9 +14,10 @@ files, and check saved route and scenario references.
    It normally starts at `http://127.0.0.1:8765/` and may choose a nearby port
    if that one is busy. Press Ctrl+C in the terminal to stop it.
 3. In **Settings**, confirm the **RailWorks folder** that contains `Assets/`
-   and `Content/`, then **Save settings**. Check the location even if Steam
-   detection found one. If **Browse…** is unavailable, or to select a package
-   folder, paste the full path.
+   and `Content/`, then **Save settings**. The status line below the field
+   says whether the folder is valid and whether `serz.exe` was found. If
+   **Browse…** is unavailable, or to select a package folder, paste the full
+   path.
 4. Go to **Install package → Analyse**. Check the destination paths, conflicts
    and warnings before **Install**. Use **Advanced mapping and ZIP encoding**
    and analyse again if the wrapper, destination prefix or names need fixing.
@@ -39,10 +40,14 @@ separately and preview them one at a time.
   to review byte-for-byte matches in RailWorks, then **Register matching mods**.
   These records reference pre-existing files; they do not establish ownership
   or authorize deletion. Uninstalling a reference does not remove its files.
-- **Scanner:** Run TscRouteScanner separately, then use **Settings → Import
-  scanner state** on its saved `state.json` (normally
-  `%LOCALAPPDATA%\TscRouteScanner\state.json`). A successful import replaces
-  the manager's earlier scan history. **Routes & dependents** and **Missing
+- **Scanner:** Use the **Scanner** tab to scan RailWorks routes directly in
+  the GUI. It reads `Content/Routes`, converts `.bin` files with the
+  RailWorks `serz.exe` (or reads plain XML-text `.bin` files when `serz.exe`
+  is absent), and stores route, per-scenario and all-scenarios results.
+  Select routes, choose whether to include scenarios, and press **Start
+  scan**; progress and warnings appear in the tab. The older **Settings →
+  Import scanner state** path still accepts TscRouteScanner's `state.json`
+  (normally `%LOCALAPPDATA%\TscRouteScanner\state.json`). **Routes & dependents** and **Missing
   assets** check direct recorded references against loose files and entries in
   `.ap` asset archives. Library search suggests candidates, not fixes; no
   missing references found is not a guarantee that a route will run.
@@ -98,8 +103,10 @@ its database local even when testing an SMB/NAS path.
   backup and byte-for-byte restoration on uninstall. Confirm newly installed
   files go to trash, manually edited files are kept, and identical adopted
   library files remain untouched on uninstall.
-- [ ] Import a matching synthetic scanner state twice and confirm no duplicate
-  scans. Check a loose reference, an `.ap` member, and a genuinely missing file.
+- [ ] In **Scanner**, scan a real route and confirm `serz.exe` is found and
+  progress completes. Check a loose reference, an `.ap` member, and a truly
+  missing file. Importing a synthetic scanner state twice must also stay
+  duplicate-free.
   In **License keys**, import or add and copy a dummy key. Check a local update
   manifest; a wrong checksum must be rejected. Preview the matching archive,
   apply it and verify the new version and expected file changes.
