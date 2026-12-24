@@ -1,0 +1,273 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>TSC Mod Manager</title>
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<div class="app">
+  <aside class="sidebar">
+    <div class="brand">
+      <div class="brand-mark">TSC</div>
+      <div>
+        <div class="brand-title">Mod Manager</div>
+        <div class="brand-sub">Train Simulator Classic</div>
+      </div>
+    </div>
+    <nav id="nav">
+      <button class="nav-item active" data-tab="dashboard"><span>◈</span> Dashboard</button>
+      <button class="nav-item" data-tab="mods"><span>▤</span> Installed mods</button>
+      <button class="nav-item" data-tab="install"><span>＋</span> Install package</button>
+      <button class="nav-item" data-tab="routes"><span>⌖</span> Routes &amp; dependents</button>
+      <button class="nav-item" data-tab="missing"><span>⚠</span> Missing assets <span id="nav-missing-badge" class="nav-badge hidden">0</span></button>
+      <button class="nav-item" data-tab="keys"><span>🔑</span> License keys</button>
+      <button class="nav-item" data-tab="updates"><span>⟳</span> Updates <span id="nav-updates-badge" class="nav-badge hidden">0</span></button>
+      <button class="nav-item" data-tab="settings"><span>⚙</span> Settings</button>
+      <button class="nav-item" data-tab="activity"><span>≡</span> Activity</button>
+    </nav>
+    <div class="sidebar-foot">
+      <div id="root-pill" class="pill pill-muted">RailWorks: …</div>
+      <button id="refresh-all" class="btn btn-ghost btn-small">Refresh data</button>
+    </div>
+  </aside>
+
+  <main>
+    <header class="topbar">
+      <div>
+        <h1 id="page-title">Dashboard</h1>
+        <p id="page-sub" class="muted">Dependency health at a glance</p>
+      </div>
+      <div class="topbar-right">
+        <span id="scanner-pill" class="pill pill-muted">Scanner: —</span>
+      </div>
+    </header>
+
+    <section id="tab-dashboard" class="tab active">
+      <div id="stat-cards" class="stat-grid"></div>
+      <div class="grid-2">
+        <div class="card">
+          <div class="card-head">
+            <h2>Quick actions</h2>
+          </div>
+          <div class="quick-grid">
+            <button class="quick" data-quick="install"><b>Install a package</b><span>.zip · .rwp · .rdp · .exe · folder</span></button>
+            <button class="quick" data-quick="scanner"><b>Import scanner results</b><span>Read TscRouteScanner state.json</span></button>
+            <button class="quick" data-quick="library"><b>Adopt library mods</b><span>Track already installed payware/freeware</span></button>
+            <button class="quick" data-quick="missing"><b>Review missing assets</b><span>See which routes are broken</span></button>
+          </div>
+        </div>
+        <div class="card">
+          <div class="card-head">
+            <h2>Routes with problems</h2>
+            <span class="muted small" id="broken-routes-count"></span>
+          </div>
+          <div id="broken-routes"></div>
+        </div>
+      </div>
+      <div class="card">
+        <div class="card-head"><h2>Recent activity</h2></div>
+        <div id="dash-activity"></div>
+      </div>
+    </section>
+
+    <section id="tab-mods" class="tab">
+      <div class="toolbar">
+        <input id="mods-search" type="search" placeholder="Filter by name, provider, product, category…">
+        <label class="check"><input type="checkbox" id="mods-show-removed"> Show removed</label>
+        <button class="btn" id="mods-refresh">Refresh</button>
+      </div>
+      <div class="card table-card">
+        <table class="data">
+          <thead>
+            <tr>
+              <th>Mod</th><th>Provider / Product</th><th>Category</th><th>Status</th>
+              <th class="num">Files</th><th class="num">Dependents</th><th class="num">Missing</th><th></th>
+            </tr>
+          </thead>
+          <tbody id="mods-body"></tbody>
+        </table>
+        <div id="mods-empty" class="empty hidden">No mods installed yet. Use “Install package” or adopt your existing library.</div>
+      </div>
+    </section>
+
+    <section id="tab-install" class="tab">
+      <div class="card">
+        <div class="card-head"><h2>Install a mod package</h2></div>
+        <div class="row">
+          <input id="install-source" type="text" placeholder="C:\Mods\My Route v1.2.zip   (or .rwp, .rdp, .exe, folder)">
+          <button class="btn" id="install-browse">Browse…</button>
+          <button class="btn btn-primary" id="install-analyze">Analyse</button>
+        </div>
+        <details class="help"><summary>Advanced mapping and ZIP encoding</summary>
+          <label class="field">Explicit destination prefix (optional)<input id="install-target" placeholder="Assets/Provider/Product or Content/Routes/route-id"></label>
+          <label class="field">Wrapper to strip (optional)<input id="install-wrapper" placeholder="Wrapper/RailWorks/"></label>
+          <label class="field">Legacy ZIP name encoding<select id="install-encoding"><option value="">ZIP default (CP437/UTF-8)</option><option value="cp1252">Windows Western (CP1252)</option><option value="cp1250">Windows Central European (CP1250)</option><option value="cp866">DOS Cyrillic (CP866)</option></select></label>
+        </details>
+        <p class="muted small">Nothing is written to the game folder until you press Install. Archives are extracted to a staging area, readmes are parsed for install notes and serial-key hints, and conflicts are listed first.</p>
+        <div id="install-progress"></div>
+      </div>
+      <div id="install-plan" class="hidden"></div>
+      <div id="install-result" class="hidden"></div>
+    </section>
+
+    <section id="tab-routes" class="tab">
+      <div class="toolbar">
+        <input id="routes-search" type="search" placeholder="Filter routes…">
+        <button class="btn" id="routes-refresh">Refresh</button>
+      </div>
+      <div class="split">
+        <div class="card table-card" id="routes-list-card">
+          <table class="data">
+            <thead><tr><th>Route</th><th class="num">Scans</th><th class="num">Assets</th><th class="num">Missing</th><th>Status</th></tr></thead>
+            <tbody id="routes-body"></tbody>
+          </table>
+          <div id="routes-empty" class="empty hidden">No route scans imported yet. Run the scanner in TscRouteScanner, then import its state.json.</div>
+        </div>
+        <div class="card" id="route-detail">
+          <div class="empty">Select a route to see its asset references, owning mods and missing dependencies.</div>
+        </div>
+      </div>
+    </section>
+
+    <section id="tab-missing" class="tab">
+      <div class="toolbar">
+        <input id="missing-search" type="search" placeholder="Filter missing assets…">
+        <button class="btn" id="missing-refresh">Refresh</button>
+      </div>
+      <div class="card table-card">
+        <table class="data">
+          <thead><tr><th>Asset</th><th>Provider / Product</th><th>State</th><th>Referenced by</th><th class="num">Refs</th><th></th></tr></thead>
+          <tbody id="missing-body"></tbody>
+        </table>
+        <div id="missing-empty" class="empty hidden">Nothing missing. All scanned route references resolve.</div>
+      </div>
+    </section>
+
+    <section id="tab-keys" class="tab">
+      <div class="grid-2">
+        <div class="card">
+          <div class="card-head"><h2>Import key file</h2></div>
+          <p class="muted small">Lines like <code>Route Name = ABCD-1234</code>, <code>name: key</code>, tab/pipe separated, or plain keys with a <code>[Section]</code> header are accepted. Keys are stored locally in the manager database in plaintext. Do not share the database.</p>
+          <div class="row">
+            <input id="keys-import-path" type="text" placeholder="C:\Mods\keys.txt">
+            <button class="btn" id="keys-import-browse">Browse…</button>
+            <button class="btn btn-primary" id="keys-import-btn">Import keys</button>
+          </div>
+        </div>
+        <div class="card">
+          <div class="card-head"><h2>Add a key manually</h2></div>
+          <div class="row">
+            <input id="key-label" type="text" placeholder="Mod / product name">
+            <input id="key-value" type="password" autocomplete="off" placeholder="Serial / key">
+            <button class="btn btn-primary" id="key-add-btn">Add</button>
+          </div>
+        </div>
+      </div>
+      <div class="card table-card">
+        <table class="data">
+          <thead><tr><th>Label</th><th>Section</th><th>Key</th><th>Stored</th><th></th></tr></thead>
+          <tbody id="keys-body"></tbody>
+        </table>
+        <div id="keys-empty" class="empty hidden">No keys stored. Import your key file to auto-match keys with payware mods.</div>
+      </div>
+    </section>
+
+    <section id="tab-updates" class="tab">
+      <div class="card">
+        <div class="card-head"><h2>Check for updates</h2></div>
+        <p class="muted small">Point to a manifest JSON describing newer mod versions. Installed mods are matched by provider/product or name; a newer version or a different source archive checksum is flagged. Download the update from the vendor yourself, then preview the local file.</p>
+        <div class="row">
+          <input id="updates-manifest" type="text" placeholder="C:\Mods\manifest.json">
+          <button class="btn" id="updates-browse">Browse…</button>
+          <button class="btn btn-primary" id="updates-check">Check now</button>
+        </div>
+        <details class="help">
+          <summary>Manifest example</summary>
+<pre>{
+  "mods": [
+    {
+      "name": "My Route",
+      "provider": "MyProvider",
+      "product": "MyRoute",
+      "version": "1.3.0",
+      "sha256": "",
+      "url": "file:///C:/Mods/MyRoute-1.3.zip"
+    }
+  ]
+}</pre>
+        </details>
+      </div>
+      <div class="card table-card">
+        <table class="data">
+          <thead><tr><th>Mod</th><th>Installed</th><th>Available</th><th>Source</th><th></th></tr></thead>
+          <tbody id="updates-body"></tbody>
+        </table>
+        <div id="updates-empty" class="empty hidden">No updates flagged. Run a check with a manifest.</div>
+      </div>
+    </section>
+
+    <section id="tab-settings" class="tab">
+      <div class="grid-2">
+        <div class="card">
+          <div class="card-head"><h2>Paths</h2></div>
+          <label class="field">RailWorks folder
+            <div class="row"><input id="set-root" type="text"><button class="btn" data-browse="dir" data-target="set-root">Browse…</button></div>
+          </label>
+          <label class="field">Library roots — one folder per line (parent containing payware/ and freeware/, or one folder of mods)
+            <textarea id="set-libs" rows="4" placeholder="C:\TSC\Mods&#10;D:\TSC\payware"></textarea>
+          </label>
+          <label class="field">Optional 7-Zip location (reference only; unpack externally)
+            <div class="row"><input id="set-7z" type="text"><button class="btn" data-browse="file" data-target="set-7z">Browse…</button></div>
+          </label>
+          <label class="field">Scanner state file (TscRouteScanner state.json)
+            <div class="row"><input id="set-scanner" type="text"><button class="btn" data-browse="file" data-target="set-scanner">Browse…</button></div>
+          </label>
+          <label class="field">Key file
+            <div class="row"><input id="set-keys" type="text"><button class="btn" data-browse="file" data-target="set-keys">Browse…</button></div>
+          </label>
+        </div>
+        <div class="card">
+          <div class="card-head"><h2>Behaviour</h2></div>
+          <div class="row">
+            <label class="field">Max retries <input id="set-retries" type="number" min="0" max="50"></label>
+            <label class="field">Retry delay (s) <input id="set-delay" type="number" min="0" max="600"></label>
+            <label class="field">Installer timeout (s) <input id="set-timeout" type="number" min="60"></label>
+          </div>
+          <label class="check"><input type="checkbox" id="set-overwrite"> Overwrite existing files by default (always backs up first)</label>
+          <label class="check"><input type="checkbox" id="set-trash"> Move uninstalled files to local trash instead of deleting</label>
+          <div class="row" style="margin-top:14px">
+            <button class="btn btn-primary" id="settings-save">Save settings</button>
+            <button class="btn" id="settings-import-scanner">Import scanner state</button>
+            <button class="btn" id="settings-library">Adopt library mods</button>
+          </div>
+          <div id="settings-info" class="info-list"></div>
+        </div>
+      </div>
+    </section>
+
+    <section id="tab-activity" class="tab">
+      <div class="card table-card">
+        <table class="data">
+          <thead><tr><th>When</th><th>Level</th><th>Action</th><th>Detail</th></tr></thead>
+          <tbody id="activity-body"></tbody>
+        </table>
+      </div>
+    </section>
+  </main>
+</div>
+
+<div id="modal" class="modal hidden">
+  <div class="modal-box">
+    <div class="modal-head">
+      <h2 id="modal-title"></h2>
+      <button class="btn btn-ghost" id="modal-close">✕</button>
+    </div>
+    <div id="modal-body" class="modal-body"></div>
+  </div>
+</div>
+<div id="toasts" class="toasts"></div>
+<script src="/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,127 @@
+'use strict';
+const $ = id => document.getElementById(id);
+const esc = val => String(val ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const fmt = n => new Intl.NumberFormat().format(n ?? 0);
+const bytes = n => n < 1024 ? `${n} B` : n < 1048576 ? `${(n/1024).toFixed(1)} KB` : `${(n/1048576).toFixed(1)} MB`;
+const val = id => String($(id).value ?? "").trim();
+const pill = (text, tone='muted') => `<span class="pill pill-${tone}">${esc(text)}</span>`;
+const btn = (text, act, id, danger=false) => `<button class="btn btn-small${danger?' btn-danger':''}" data-act="${act}" data-id="${esc(id)}">${esc(text)}</button>`;
+const banner = (text, tone='warn') => `<div class="banner banner-${tone}">${esc(text)}</div>`;
+const empty = text => `<div class="empty">${esc(text)}</div>`;
+const table = (cols, rows) => `<div class="files-scroll"><table class="data"><thead><tr>${cols.map(c=>`<th>${esc(c)}</th>`).join('')}</tr></thead><tbody>${rows.map(row=>`<tr>${row.map(c=>`<td>${c}</td>`).join('')}</tr>`).join('')}</tbody></table></div>`;
+const status = s => pill(s, ({installed:'ok',manual:'purple',partial:'warn',missing:'bad',damaged:'bad',ok:'ok',removed:'muted',matched:'accent'})[s] || 'muted');
+const titles = {dashboard:['Dashboard','Installation and dependency status'], mods:['Installed mods','Verify files, review route usage, and manage installations'], install:['Install package','Review the file plan before changing RailWorks'], routes:['Routes & dependents','Imported scans are not a guarantee that a route will run'], missing:['Missing assets','Find unresolved blueprint references in saved scans'], keys:['License keys','For use in the vendor’s installer'], updates:['Updates','Check a manifest or select a local replacement package'], settings:['Settings','Choose the local game and library folders'], activity:['Activity','Recent manager operations']};
+const state = {tab:'dashboard', plan:null, mods:[], routes:[], missing:[], keys:[], updates:[], update:null, cfg:null};
+function toast(text, kind='ok') {const node=document.createElement('div'); node.className=`toast ${kind}`; node.setAttribute('role','status'); node.textContent=text; $('toasts').append(node); setTimeout(()=>node.remove(),6500);}
+async function api(path, body, method=body===undefined?'GET':'POST') {
+  const opts={method,headers:{'X-TSC-Local':'1'}};
+  if(body!==undefined) {opts.headers['Content-Type']='application/json';opts.body=JSON.stringify(body);}
+  const r=await fetch(`/api/${path}`,opts); const d=await r.json(); if(!r.ok||d.ok===false) throw new Error(d.error||`HTTP ${r.status}`); return d;
+}
+function run(button, fn) {return async (...args)=>{if(button?.disabled)return; if(button)button.disabled=true; try {await fn(...args);}catch(e){toast(e.message,'err');}finally{if(button)button.disabled=false;}};}
+function click(id, fn){const b=$(id);b.addEventListener('click',run(b,fn));}
+function modal(title,html){$('modal-title').textContent=title;$('modal-body').innerHTML=html;$('modal').classList.remove('hidden');$('modal-close').focus();}
+function shut(){$('modal').classList.add('hidden');$('modal-body').replaceChildren();}
+function action(id, fn){$(id).addEventListener('click',e=>{const b=e.target.closest('button[data-act]');if(b)void run(b,()=>fn(b.dataset.act,b.dataset.id,b))();});}
+function search(rows, id, keys){const q=val(id).toLowerCase();return q?rows.filter(r=>keys.some(k=>String(r[k]??'').toLowerCase().includes(q))):rows;}
+function rows(id, emptyId, data, render){$(id).innerHTML=data.map(render).join('');$(emptyId).classList.toggle('hidden',!!data.length);}
+function activity(items){return items.map(x=>`<tr><td>${esc(x.ts)}</td><td>${pill(x.level,x.level==='warn'?'warn':'muted')}</td><td>${esc(x.action)}</td><td>${esc(x.detail)}</td></tr>`).join('');}
+async function refresh(){
+  const d=await api('state'); const s=d.summary; state.cfg=d.config;
+  const root=$('root-pill'); root.className=`pill pill-${s.root_available?'ok':'warn'}`;root.textContent=s.root_available?'RailWorks selected':'RailWorks not set';root.title=s.root;
+  $('scanner-pill').textContent=`Scanner: ${fmt(s.scanner_scans)} saved scans`;
+  for(const [id,n] of [['missing',s.missing_assets],['updates',s.updates_available]]){const el=$(`nav-${id}-badge`);el.textContent=n;el.classList.toggle('hidden',!n);}
+  $('stat-cards').innerHTML=[['Tracked mods',s.mods],['Tracked files',s.tracked_files],['Routes scanned',s.routes],['Missing assets',s.missing_assets,s.missing_assets?'bad':''],['Updates',s.updates_available]].map(([l,n,c=''])=>`<div class="stat ${c}"><div class="stat-label">${l}</div><div class="stat-value">${fmt(n)}</div></div>`).join('');
+  $('dash-activity').innerHTML=d.activity.length?`<table class="data"><tbody>${activity(d.activity.slice(0,6))}</tbody></table>`:empty('No activity yet.');
+  $('broken-routes-count').textContent=`${s.routes_broken} with missing assets`;
+  $('broken-routes').innerHTML=s.scanner_scans?(s.routes_broken?'<p>Open Routes to review missing dependencies.</p>':empty('No missing assets in the imported scans.')):empty('Import scanner results to check references.');
+}
+async function tab(name){
+  state.tab=name; document.querySelectorAll('.tab').forEach(e=>e.classList.toggle('active',e.id===`tab-${name}`));document.querySelectorAll('[data-tab]').forEach(e=>e.classList.toggle('active',e.dataset.tab===name));
+  [$('page-title').textContent,$('page-sub').textContent]=titles[name];
+  if(name==='mods')await loadMods(); if(name==='routes')await loadRoutes();if(name==='missing')await loadMissing();if(name==='keys')await loadKeys();if(name==='updates')await loadUpdates();if(name==='settings'){if(!state.cfg)await refresh();settings();}if(name==='activity')$('activity-body').innerHTML=activity((await api('activity')).activity);if(name==='dashboard')await refresh();
+}
+async function browse(id,kind='file'){const d=await api('browse',{kind});if(d.path)$(id).value=d.path;}
+function renderMods(){rows('mods-body','mods-empty',search(state.mods,'mods-search',['name','provider','product','category','version','status']),m=>`<tr><td><div class="cell-main">${esc(m.name)}</div>${esc(m.version)}</td><td>${esc([m.provider,m.product].filter(Boolean).join(' / '))}</td><td>${esc(m.category)}</td><td>${status(m.status)}</td><td class="num">${fmt(m.present_files)} / ${fmt(m.tracked_files)}</td><td class="num">${fmt(m.dependents_count)}</td><td class="num">${fmt(m.missing_refs)}</td><td><div class="btn-row">${btn('Details','detail',m.id)}${m.status==='removed'?'':btn('Verify','verify',m.id)+btn('Update','update',m.id)+btn('Uninstall','remove',m.id,true)}</div></td></tr>`);}
+async function loadMods(){state.mods=(await api(`mods${$('mods-show-removed').checked?'?removed=1':''}`)).mods;renderMods();}
+async function detail(id){
+  const d=await api(`mods/${id}`),m=d.mod; const k=(await api('keys')).keys;
+  modal(m.name, `<dl class="kv"><dt>Source</dt><dd>${esc(m.source_path)}</dd><dt>Version</dt><dd>${esc(m.version||'Unknown')}</dd><dt>Backups</dt><dd>${d.backups.length}</dd></dl><h3>Route / scenario dependents</h3>${d.dependents.length?table(['Route','Scope','Exact'],d.dependents.map(x=>[esc(x.route_name),esc(x.aggregate?'All-scenarios aggregate':x.scenario_id||'Route'),x.aggregate?pill('Scenario unknown','warn'):'Yes'])):empty('No exact asset matches in saved scans.')}
+  <h3>Files</h3>${table(['RailWorks-relative path','Tracking'],d.files.slice(0,1200).map(f=>[esc(f.rel_path),status(f.state)]))}
+  ${d.files.length>1200?`<p>First 1,200 of ${fmt(d.files.length)} files.</p>`:''}
+  <h3>${esc(m.readme_name||'Readme')}</h3>${d.readme_preview?`<pre class="readme-box">${esc(d.readme_preview)}</pre>`:empty('No text readme stored.')}
+  <label class="field">Notes<textarea id="mod-notes" rows="3">${esc(m.notes)}</textarea></label>${btn('Save notes','notes',id)}
+  <h3>License key reference</h3><select id="mod-key"><option value="">No key linked</option>${k.map(x=>`<option value="${x.id}" ${x.id===m.key_id?'selected':''}>${esc(x.label)}</option>`).join('')}</select>${btn('Link selected key','key',id)}${btn('Copy linked key','copy-linked',m.key_id||'')}
+  ${d.keys.length?`<p class="muted small">Possible matches: ${d.keys.map(x=>esc(x.label)).join(', ')}. Verify before linking.</p>`:''}`);
+}
+async function beginUpdate(id, info={}){const m=(await api(`mods/${id}`)).mod;state.update={...info,mod:m};state.plan=null;$('install-result').classList.add('hidden');$('install-source').value=info.source||'';for(const x of ['install-target','install-wrapper','install-encoding'])$(x).value='';renderPlan();await tab('install');$('install-source').focus();}
+async function modAction(a,id){
+  if(a==='detail')return detail(id);
+  if(a==='verify'){const {result:r}=await api(`mods/${id}/verify`,{});modal('Verify files',`<p>${r.ok} unchanged · ${r.missing} missing · ${r.modified} modified · ${r.files.filter(f=>f.status==='unreadable').length} unreadable</p>${table(['File','Status'],r.files.filter(f=>f.status!=='ok').map(f=>[esc(f.rel_path),status(f.status)]))}`);return loadMods();}
+  if(a==='update')return beginUpdate(id);
+  if(a==='remove'){const d=await api(`mods/${id}`);const n=d.dependents.length;modal(`Uninstall ${d.mod.name}?`,`${banner(n?`${n} saved route/scenario scopes reference files from this mod. Uninstalling may break them.`:'No exact dependents found in saved scans. This is not proof that nothing uses the mod.')}`+`<p>Modified and unowned files are kept. Backups of overwritten files are restored where possible.</p>${btn('Confirm uninstall','confirm-remove',id,true)}`);}
+}
+function renderPlan(){
+ const box=$('install-plan'),p=state.plan,u=state.update;
+ box.classList.toggle('hidden',!p&&!u);
+ if(!p){box.innerHTML=u?`<div class="card">Updating <b>${esc(u.mod.name)}</b>. Choose the replacement package. ${btn('Cancel update','cancel','')}</div>`:'';return;}
+ const m=u?.mod||p.detected, conflicts=p.files.filter(f=>f.conflict.exists).length;
+ box.innerHTML=`<div class="card"><div class="card-head"><h2>${u?'Update preview':'Install preview'}</h2>${pill(p.source_type,'accent')}</div>
+ <p class="muted mono">${esc(p.source)} → ${esc(state.cfg?.settings.railworks_root||'RailWorks not selected')}</p><p>${fmt(p.file_count)} mapped files · ${bytes(p.total_size)} · ${fmt(conflicts)} existing paths</p>${p.update?`<p>Update target: <b>${esc(p.update.name)}</b> (installed ${esc(p.update.installed_version||'unknown')} → ${esc(p.update.new_version||'unknown')})</p>${p.update.withdraw.length?`<details><summary>${p.update.withdraw.length} old file(s) will be withdrawn after a successful copy</summary>${table(['Withdrawn path'],p.update.withdraw.map(x=>[esc(x)]))}</details>`:''}`:''}
+ ${p.warnings.map(w=>banner(w)).join('')}
+ ${p.needs_run?banner('Only run an installer you trust. Use the vendor’s normal prompts for your serial. Changes to existing files, registry entries, and files outside the game tree cannot be undone by this manager.'):''}
+ <div class="grid-2"><label class="field">Name<input id="p-name" value="${esc(m.name)}"></label><label class="field">Version<input id="p-version" value="${esc(u?.version||p.detected.version||m.version)}"></label>
+ <label class="field">Provider<input id="p-provider" value="${esc(m.provider)}"></label><label class="field">Product<input id="p-product" value="${esc(m.product)}"></label>
+ <label class="field">Category<select id="p-category">${['freeware','payware'].map(c=>`<option ${c===m.category?'selected':''}>${c}</option>`).join('')}</select></label>
+ <label class="field">Existing local key<select id="p-key"><option value="">None</option>${state.keys.map(k=>`<option value="${k.id}" ${k.id===m.key_id?'selected':''}>${esc(k.label)}</option>`).join('')}</select></label></div>
+ <label class="field">Notes<textarea id="p-notes" rows="2">${esc(m.notes||'')}</textarea></label>
+ <label class="check"><input id="p-license" type="checkbox" ${(p.license_required||m.license_required)?'checked':''}> Requires a vendor key</label>
+ ${p.readme?`<details open><summary>${esc(p.readme_name||'Readme')}</summary><pre class="readme-box">${esc(p.readme)}</pre></details>`:''}
+ ${p.docs?.filter(d=>d.binary).length?`<p>Open these documents from the original package: ${p.docs.filter(d=>d.binary).map(d=>esc(d.path)).join(', ')}</p>`:''}
+ ${p.needs_run?'':`<label class="check"><input id="p-overwrite" type="checkbox" ${state.cfg?.settings.overwrite_on_install==='1'?'checked':''}> Replace conflicting unowned files (with backups)</label>${table(['Source','Destination','Size','Current file'],p.files.slice(0,1200).map(f=>[esc(f.source),esc(f.target),bytes(f.size),f.conflict.blocked?pill('Blocked destination','bad'):f.conflict.exists?pill(f.conflict.owner||'Existing','warn'):'—']))}${p.files.length>1200?`<p>First 1,200 of ${fmt(p.files.length)} mapped files.</p>`:''}${p.excluded?.length?`<details><summary>${p.excluded.length} excluded files</summary>${table(['Name','Reason'],p.excluded.slice(0,150).map(f=>[esc(f.source),esc(f.reason)]))}</details>`:''}`}
+ <div class="btn-row">${p.file_count||p.needs_run?btn(p.needs_run?'Run trusted installer':u?'Apply update':'Install','commit',''):''}${btn('Discard preview','cancel','')}</div></div>`;
+}
+async function preview(){
+ if(!val('install-source'))throw Error('Choose a package or folder first.');
+ if(state.plan) await api('install/discard',{token:state.plan.token});state.plan=null;renderPlan();
+ $('install-progress').textContent='Reading the package and building a preview…';
+ try {const d=await api('install/preview',{source:val('install-source'),expected_sha256:state.update?.sha256||'',overrides:{asset_root:val('install-target'),strip_prefix:val('install-wrapper'),zip_encoding:val('install-encoding')},update_mod_id:state.update?.mod.id});state.plan=d.plan;state.keys=(await api('keys')).keys;$('install-result').classList.add('hidden');renderPlan();}finally{$('install-progress').textContent='';}
+}
+async function installAction(a){
+ if(a==='cancel'){if(state.plan)await api('install/discard',{token:state.plan.token});state.update=null;state.plan=null;renderPlan();return;}
+ const p=state.plan,u=state.update;if(!p)return;
+ if(p.needs_run&&!confirm('Launch this vendor program on this computer? Only proceed if you trust the file.'))return;
+ const d=await api('install/commit',{token:p.token,name:val('p-name'),provider:val('p-provider'),product:val('p-product'),version:val('p-version'),category:val('p-category'),notes:val('p-notes'),license_required:$('p-license').checked,key_id:Number(val('p-key'))||null,overwrite:!!$('p-overwrite')?.checked,run_confirmed:p.needs_run,update_mod_id:u?.mod.id});
+ const r=d.result;state.plan=null;state.update=null;renderPlan();
+ $('install-result').classList.remove('hidden');$('install-result').innerHTML=`<div class="card"><h2>${esc(r.name)}: ${esc(r.status)}</h2><p>${r.copied} copied / captured · ${r.skipped} skipped · ${r.failed.length} failures</p>${(r.warnings||[]).map(w=>banner(w)).join('')}<pre class="readme-box">${esc(r.log)}</pre></div>`;await refresh();
+}
+function renderRoutes(){rows('routes-body','routes-empty',search(state.routes,'routes-search',['name','route_id']),r=>`<tr><td>${btn(r.name,'route',r.route_id)}<div class="cell-sub">${esc(r.route_id)}</div></td><td>${fmt(r.scans.length)}</td><td>${fmt(r.asset_count)}</td><td>${fmt(r.missing_count)}</td><td>${r.missing_count?pill('Missing','bad'):pill('No missing found','ok')}</td></tr>`);}
+async function loadRoutes(){state.routes=(await api('routes')).routes;renderRoutes();}
+async function openRoute(id){const r=await api(`routes/${encodeURIComponent(id)}`);$('route-detail').innerHTML=`<h2>${esc(r.name)}</h2><p>${fmt(r.missing_count)} missing unique paths in saved scans.</p>${table(['Asset','Scan','State','Tracked mod'],r.rows.slice(0,1000).map(x=>[esc(x.asset_path),esc(x.scope_name),status(x.state),esc(x.owner_mod_name||'—')]))}${r.rows.length>1000?`<p>First 1,000 of ${fmt(r.rows.length)} references.</p>`:''}`;}
+function renderMissing(){rows('missing-body','missing-empty',search(state.missing,'missing-search',['asset_path','provider','product','owner_mod_name']),m=>`<tr><td class="mono">${esc(m.asset_path)}</td><td>${esc([m.provider,m.product].filter(Boolean).join(' / '))}</td><td>${status(m.state)}</td><td>${m.routes.map(esc).join('<br>')}</td><td>${fmt(m.ref_count)}</td><td>${btn('Find in library','find',m.asset_path)}</td></tr>`);}
+async function loadMissing(){state.missing=(await api('missing')).missing;$('missing-empty').textContent=state.cfg&&!state.cfg.resolved?'Import scans to check for missing assets.':'No missing assets reported. Import scanner results if you haven’t yet.';renderMissing();}
+async function loadKeys(){state.keys=(await api('keys')).keys;rows('keys-body','keys-empty',state.keys,k=>`<tr><td>${esc(k.label)}</td><td>${esc(k.section)}</td><td>••••••••</td><td>${esc(k.created_at)}</td><td>${btn('Copy','copy',k.id)}${btn('Remove','delete',k.id,true)}</td></tr>`);}
+async function copyKey(id){if(!id)throw Error('No key linked.');const d=await api(`keys/${id}`);if(navigator.clipboard)await navigator.clipboard.writeText(d.value);else{const e=document.createElement('textarea');e.value=d.value;document.body.append(e);e.select();const copied=document.execCommand('copy');e.remove();if(!copied)throw Error('Clipboard unavailable.');}toast('Key copied. Paste it into the vendor installer.');}
+async function loadUpdates(){state.updates=(await api('updates')).updates;rows('updates-body','updates-empty',state.updates,u=>`<tr><td>${esc(u.name)}</td><td>${esc(u.installed_version||'Unknown')}</td><td>${esc(u.available_version||'Different archive')}</td><td class="mono">${esc(u.url||'Choose a local file')}</td><td>${btn('Preview local file','update',u.mod_id)}</td></tr>`);}
+function settings(){const s=state.cfg.settings,r=state.cfg.resolved;let libs=[];try{libs=JSON.parse(s.library_roots);}catch{};for(const [id,v] of Object.entries({'set-root':s.railworks_root,'set-libs':libs.join('\n'),'set-7z':s.sevenzip_path,'set-scanner':r.scanner_state_path,'set-keys':s.keys_file,'set-retries':s.max_retries,'set-delay':s.retry_delay,'set-timeout':s.exe_timeout}))$(id).value=v||'';$('set-overwrite').checked=s.overwrite_on_install==='1';$('set-trash').checked=s.trash_on_uninstall==='1';$('settings-info').textContent=`Data: ${r.data_dir} · 7-Zip: ${r.sevenzip||'not detected'}`;}
+async function save(){const d=await api('settings',{railworks_root:val('set-root'),library_roots:val('set-libs'),sevenzip_path:val('set-7z'),scanner_state_path:val('set-scanner'),keys_file:val('set-keys'),max_retries:val('set-retries'),retry_delay:val('set-delay'),exe_timeout:val('set-timeout'),overwrite_on_install:$('set-overwrite').checked?'1':'0',trash_on_uninstall:$('set-trash').checked?'1':'0'}); toast(d.warnings.join(' · ')||'Settings saved.',d.warnings.length?'err':'ok');await refresh();}
+async function importScans(){const d=await api('scanner/import',{path:val('set-scanner')});toast(`${d.scans} scans and ${d.assets} asset rows imported.`);await refresh();}
+async function reviewLibrary(){const {result:r}=await api('library/scan',{adopt:false});if(r.error)throw Error([...(r.warnings||[]),r.error].join(' '));modal('Review existing library matches',`<p>Only matching file contents are evidence of a match. This does not prove exclusive ownership of existing game files.</p>${(r.warnings||[]).map(w=>banner(w)).join('')}${table(['Folder','Status','Files matched'],r.items.map(x=>[esc(x.folder),status(x.status),fmt(x.found_files)]))}${r.items.some(x=>x.status==='found')?btn('Register matching mods','adopt',''):''}`);}
+$('nav').addEventListener('click',e=>{const b=e.target.closest('[data-tab]');if(b)void run(b,()=>tab(b.dataset.tab))();});
+document.querySelectorAll('[data-quick]').forEach(b=>b.addEventListener('click',run(b,async()=>{const n=b.dataset.quick;if(n==='scanner'||n==='library'){await tab('settings');if(n==='library')await reviewLibrary();}else await tab(n);})));
+click('refresh-all',async()=>{await refresh();if(state.tab!=='dashboard')await tab(state.tab);});click('modal-close',shut);$('modal').addEventListener('click',e=>{if(e.target===$('modal'))shut();});document.addEventListener('keydown',e=>{if(e.key==='Escape')shut();});
+click('mods-refresh',loadMods);$('mods-search').addEventListener('input',renderMods);$('mods-show-removed').addEventListener('change',run(null,loadMods));action('mods-body',modAction);
+click('install-browse',()=>browse('install-source'));click('install-analyze',preview);action('install-plan',installAction);
+click('routes-refresh',loadRoutes);$('routes-search').addEventListener('input',renderRoutes);action('routes-body',(_,id)=>openRoute(id));
+click('missing-refresh',loadMissing);$('missing-search').addEventListener('input',renderMissing);action('missing-body',async(_,id)=>{const d=await api('library/provide',{asset_path:id});modal('Library matches',(d.warnings?.length?`<div class="banner banner-warn">${d.warnings.map(esc).join('<br>')}</div>`:'')+(d.providers.length?table(['Source','Archive member'],d.providers.map(p=>[esc(p.path),esc(p.entry||'—')])):empty('No matching file found in the configured library.')));});
+click('keys-import-browse',()=>browse('keys-import-path'));click('keys-import-btn',async()=>{const d=await api('keys/import',{path:val('keys-import-path')});toast(`${d.imported} entries read.`);await loadKeys();});click('key-add-btn',async()=>{await api('keys',{label:val('key-label'),value:val('key-value')});$('key-value').value='';await loadKeys();});action('keys-body',async(a,id)=>{if(a==='copy')return copyKey(id);if(confirm('Remove this key from the local manager database?')){await api(`keys/${id}`,undefined,'DELETE');await loadKeys();}});
+click('updates-browse',()=>browse('updates-manifest'));click('updates-check',async()=>{const d=await api('updates/check',{manifest_path:val('updates-manifest')});toast(`${d.available.length} updates flagged.${d.warnings.length?' '+d.warnings.join(' '):''}`);await loadUpdates();await refresh();});action('updates-body',async(_,id)=>{const u=state.updates.find(u=>u.mod_id===Number(id));await beginUpdate(id,{version:u?.available_version,sha256:u?.sha256});});
+document.querySelectorAll('[data-browse]').forEach(b=>b.addEventListener('click',run(b,()=>browse(b.dataset.target,b.dataset.browse))));click('settings-save',save);click('settings-import-scanner',importScans);click('settings-library',reviewLibrary);
+action('modal-body',async(a,id)=>{
+ if(a==='notes'){await api(`mods/${id}/notes`,{notes:val('mod-notes')});toast('Notes saved.');}
+ if(a==='key'){await api(`mods/${id}/key`,{key_id:Number(val('mod-key'))||null});await detail(id);}
+ if(a==='copy-linked')return copyKey(id);
+ if(a==='confirm-remove'){const {result:r}=await api(`mods/${id}/uninstall`,{});modal('Uninstall result',`<p>${r.removed} removed · ${r.restored} restored · ${r.skipped.length} kept · ${r.errors.length} errors</p><pre class="readme-box">${esc([...r.skipped,...r.errors].map(x=>`${x.path}: ${x.reason||x.status}`).join('\n')+'\n'+r.log)}</pre>`);await refresh();await loadMods();}
+ if(a==='adopt'){const {result:r}=await api('library/scan',{adopt:true});if(r.error)throw Error(r.error);toast(`${r.adopted} matching mods registered.`);shut();await refresh();}
+});
+void run(null,refresh)();

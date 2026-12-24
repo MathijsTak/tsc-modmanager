@@ -1,0 +1,116 @@
+# TSC Mod Manager
+
+A Windows-first, local browser GUI for managing Train Simulator Classic
+(RailWorks) add-ons. Preview package changes, track and verify installed
+files, and check saved route and scenario references.
+
+## Quick start
+
+1. Install **Python 3.11 or newer** (needed for legacy ZIP filename encoding).
+   No third-party Python packages are required to run the app.
+2. On Windows, double-click **`TSC-ModManager.bat`** or run `py -3 app.py`
+   from this folder. With Python on `PATH`, `python app.py` also works. Open
+   the URL printed in the terminal if the browser does not open automatically.
+   It normally starts at `http://127.0.0.1:8765/` and may choose a nearby port
+   if that one is busy. Press Ctrl+C in the terminal to stop it.
+3. In **Settings**, confirm the **RailWorks folder** that contains `Assets/`
+   and `Content/`, then **Save settings**. Check the location even if Steam
+   detection found one. If **Browse…** is unavailable, or to select a package
+   folder, paste the full path.
+4. Go to **Install package → Analyse**. Check the destination paths, conflicts
+   and warnings before **Install**. Use **Advanced mapping and ZIP encoding**
+   and analyse again if the wrapper, destination prefix or names need fixing.
+   **Discard preview** leaves the game files untouched. In **Installed mods**,
+   use **Details**, **Verify**, or **Uninstall**.
+
+The app accepts folders and ZIP-compatible **`.zip`, `.rwp`, `.rpk`, and
+`.rdp`** packages. For `.7z`, `.rar`, non-ZIP variants and other containers,
+follow the vendor's unpacking instructions outside the manager, then point it
+at the extracted folder. For a native RWP that cannot be previewed, use
+RailWorks Utilities as directed by the vendor. The app does not invoke external
+extractors. For an unknown `.rdp` variant, confirm the extension or provide a
+non-sensitive sample before assuming support. Unpack multiple nested packages
+separately and preview them one at a time.
+
+## Library, routes, updates and keys
+
+- **Existing library:** Enter one library root per line in **Settings**, for
+  example a parent with `payware/` and `freeware/`. Use **Adopt library mods**
+  to review byte-for-byte matches in RailWorks, then **Register matching mods**.
+  These records reference pre-existing files; they do not establish ownership
+  or authorize deletion. Uninstalling a reference does not remove its files.
+- **Scanner:** Run TscRouteScanner separately, then use **Settings → Import
+  scanner state** on its saved `state.json` (normally
+  `%LOCALAPPDATA%\TscRouteScanner\state.json`). A successful import replaces
+  the manager's earlier scan history. **Routes & dependents** and **Missing
+  assets** check direct recorded references against loose files and entries in
+  `.ap` asset archives. Library search suggests candidates, not fixes; no
+  missing references found is not a guarantee that a route will run.
+- **Updates:** In **Updates**, check a local manifest (e.g.
+  `{"mods":[{"name":"Example Pack","version":"1.2"}]}`), or use **Update**
+  on an installed mod. For a manifest result, choose **Preview local file**,
+  then select the replacement package yourself. An optional manifest `sha256`
+  must match the selected archive before preview. Manifest URLs are displayed
+  as reference only; the app does not download them or run vendor updates.
+- **License keys:** Add or import keys under **License keys** and use **Copy**
+  to paste into a vendor installer yourself. The app does not enter keys or
+  activate licenses. Keys are plaintext in the local database; keep it out of
+  shared/synced folders and avoid exposing the clipboard or key files.
+
+## Safety and limits
+
+- The server only listens on `127.0.0.1`. Use it on the machine that can access
+  RailWorks and the package paths. Do not proxy or forward it to other devices.
+- Analysis does not write into RailWorks. File installs skip conflicts by
+  default; approved replacement of an unowned file backs it up first. Files
+  owned by another mod are not overwritten. Normal uninstall keeps modified,
+  shared and pre-existing files, restores available valid backups where safe,
+  and moves removed files to manager trash by default. Copy retries apply to
+  replacement writes, not every filesystem operation. Install/update can be
+  partial; check the result and **Activity**. Keep your own backup of RailWorks.
+- **EXE installers:** On Windows, **Run trusted installer** requires explicit
+  confirmation and launches the installer interactively, with no sandbox. The
+  manager detects additions and changes by comparing file size and modification
+  time under `Assets/`, `Content/`, `Manuals/` and `PackageInfo/`. It does not
+  track deletions, registry changes or writes elsewhere. Check the vendor's
+  result yourself: captured changes do not prove a successful install.
+  Uninstall leaves changed pre-existing files in place; there is no pre-run
+  backup or rollback for them. Run vendor updates separately.
+- On Windows the app keeps `modmanager.db`, staging, backups and trash under
+  `%LOCALAPPDATA%\TscModManager` by default. Use `--data "C:\TSCMM-QA\data"`
+  to select a fresh, local data directory for testing.
+
+## Windows / NAS QA checklist (not yet verified here)
+
+Use a fresh local data directory and a disposable RailWorks tree with `Assets/`
+and `Content/`. Use synthetic packages and dummy keys only. Keep the app and
+its database local even when testing an SMB/NAS path.
+
+- [ ] In Command Prompt, set a fresh local data path, e.g.
+  `set "TSCMM_DATA=C:\TSCMM-QA\data"`, then run `TSC-ModManager.bat` there.
+  Check that the browser opens on loopback and the printed database path is in
+  that directory. Select the disposable RailWorks tree before trying writes.
+- [ ] Preview, discard, install and verify a small ZIP-compatible package and a
+  folder with spaces, accents, brackets and parentheses. Check an explicit
+  legacy ZIP encoding if a fixture is available. Confirm no game writes on
+  preview/discard and visible rejection of unsafe or case-colliding entries.
+- [ ] Confirm an unowned conflict is skipped by default, then opt in and check
+  backup and byte-for-byte restoration on uninstall. Confirm newly installed
+  files go to trash, manually edited files are kept, and identical adopted
+  library files remain untouched on uninstall.
+- [ ] Import a matching synthetic scanner state twice and confirm no duplicate
+  scans. Check a loose reference, an `.ap` member, and a genuinely missing file.
+  In **License keys**, import or add and copy a dummy key. Check a local update
+  manifest; a wrong checksum must be rejected. Preview the matching archive,
+  apply it and verify the new version and expected file changes.
+- [ ] Try the mapped drive or UNC path intended for use, first with a synthetic
+  package or library, then with a disposable game tree on the share if relevant.
+  Set a short, nonzero retry delay and several retries. Hold a target open
+  while allowing other reads but denying rename/delete, so the backup can be
+  read. Release the lock during the retry window, then hold it past the window
+  in a fresh trial. Compare the result and **Activity** with the bytes on disk;
+  a persistent failure must be visible and not truncate the original. Check
+  uninstall/restore with local trash and backups from that share.
+- [ ] Review the EXE warning and cancel at the confirmation; nothing should run.
+  To verify capture behavior separately, use only an approved harmless test
+  executable on a disposable Windows tree, never a real vendor installer.
