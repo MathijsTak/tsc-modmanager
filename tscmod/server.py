@@ -17,7 +17,7 @@ from . import config, keys as keys_mod, library, native_scanner, scanner, update
 from .installer import analyze, commit, discard_plan, sha256_file, uninstall, verify_mod
 from .store import Store
 
-APP_VERSION = "0.2.0"
+APP_VERSION = "0.3.0"
 WEB_DIR = Path(__file__).resolve().parent.parent / "web"
 SETTINGS_KEYS = {
     "railworks_root", "library_roots", "max_retries", "retry_delay",
@@ -428,6 +428,8 @@ class Handler(BaseHTTPRequestHandler):
                 overrides = dict(body.get("overrides") or {})
                 if body.get("update_mod_id"):
                     overrides["update_mod_id"] = int(body["update_mod_id"])
+                if body.get("password"):
+                    overrides["password"] = str(body["password"])
                 plan = analyze(store, source, overrides=overrides)
                 if expected_hash and plan["source_sha256"].lower() != expected_hash:
                     discard_plan(plan["token"])
@@ -463,7 +465,13 @@ class Handler(BaseHTTPRequestHandler):
                 store.update_mod(mod_id, notes=str(body.get("notes") or ""))
                 return {"ok": True}
             if path == "/api/library/scan":
-                return {"ok": True, "result": library.discover(store, adopt=bool(body.get("adopt", True)))}
+                match_mode = str(body.get("match_mode") or "content")
+                if match_mode not in ("content", "structure"):
+                    raise ApiError("match_mode must be content or structure")
+                return {"ok": True, "result": library.discover(
+                    store, adopt=bool(body.get("adopt", True)),
+                    match_mode=match_mode, owned=bool(body.get("owned", False)),
+                )}
             if path == "/api/library/provide":
                 asset = str(body.get("asset_path") or "")
                 if not asset:

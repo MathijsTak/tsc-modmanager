@@ -28,18 +28,23 @@ The app accepts folders and ZIP-compatible **`.zip`, `.rwp`, `.rpk`, and
 `.rdp`** packages. For `.7z`, `.rar`, non-ZIP variants and other containers,
 follow the vendor's unpacking instructions outside the manager, then point it
 at the extracted folder. For a native RWP that cannot be previewed, use
-RailWorks Utilities as directed by the vendor. The app does not invoke external
-extractors. For an unknown `.rdp` variant, confirm the extension or provide a
-non-sensitive sample before assuming support. Unpack multiple nested packages
-separately and preview them one at a time.
+RailWorks Utilities as directed by the vendor. If a 7-Zip path is configured,
+EXE installers are first inspected with 7-Zip (and a vendor key/password prompt
+appears when the package is protected); without 7-Zip they launch in
+run-and-capture mode. For an unknown `.rdp` variant, confirm the extension or
+provide a non-sensitive sample before assuming support. Unpack multiple nested
+packages separately and preview them one at a time.
 
 ## Library, routes, updates and keys
 
 - **Existing library:** Enter one library root per line in **Settings**, for
   example a parent with `payware/` and `freeware/`. Use **Adopt library mods**
-  to review byte-for-byte matches in RailWorks, then **Register matching mods**.
-  These records reference pre-existing files; they do not establish ownership
-  or authorize deletion. Uninstalling a reference does not remove its files.
+  to review installed files by source folder. Identical bytes are content
+  matches; **Include path-only matches** also matches files that exist at the
+  same RailWorks path but differ in bytes (useful when installers are gone).
+  By default adopted files are references only and Uninstall keeps them. Tick
+  **Take ownership** to let Uninstall move these already-installed files to
+  the manager trash. Review the preview before taking ownership.
 - **Scanner:** Use the **Scanner** tab to scan RailWorks routes directly in
   the GUI. It reads `Content/Routes`, converts `.bin` files with the
   RailWorks `serz.exe` (or reads plain XML-text `.bin` files when `serz.exe`
@@ -49,18 +54,23 @@ separately and preview them one at a time.
   Import scanner state** path still accepts TscRouteScanner's `state.json`
   (normally `%LOCALAPPDATA%\TscRouteScanner\state.json`). **Routes & dependents** and **Missing
   assets** check direct recorded references against loose files and entries in
-  `.ap` asset archives. Library search suggests candidates, not fixes; no
-  missing references found is not a guarantee that a route will run.
-- **Updates:** In **Updates**, check a local manifest (e.g.
-  `{"mods":[{"name":"Example Pack","version":"1.2"}]}`), or use **Update**
-  on an installed mod. For a manifest result, choose **Preview local file**,
-  then select the replacement package yourself. An optional manifest `sha256`
-  must match the selected archive before preview. Manifest URLs are displayed
-  as reference only; the app does not download them or run vendor updates.
+  `.ap` asset archives. Missing assets are grouped **by scenario** with route
+  and scenario names; the filter shows only the assets missing from a chosen
+  scenario. Library search suggests candidates, not fixes; no missing
+  references found is not a guarantee that a route will run. Route rows are
+  clickable to open their dependents; missing-asset references show route and
+  scenario names when known, otherwise the route ID.
+- **Updates:** The manifest **Updates** tab is hidden for now while that
+  feature is reworked. The **Update** button on an installed mod still opens
+  the install preview with `update_mod_id`, so you can point it at a local
+  replacement package and review withdrawn files before applying. No remote
+  download or vendor-update reconciliation is performed.
 - **License keys:** Add or import keys under **License keys** and use **Copy**
-  to paste into a vendor installer yourself. The app does not enter keys or
-  activate licenses. Keys are plaintext in the local database; keep it out of
-  shared/synced folders and avoid exposing the clipboard or key files.
+  to paste into a vendor installer yourself. For a key/password-protected ZIP
+  or EXE payload, the install analyzer requests the key before reading the
+  package and uses it only for that preview; it is not stored in the plan.
+  Keys in the local database are plaintext; keep it out of shared/synced
+  folders and avoid exposing the clipboard or key files.
 
 ## Safety and limits
 

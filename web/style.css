@@ -159,7 +159,10 @@ textarea { resize: vertical; font-family: var(--mono); font-size: 12.5px; }
 .btn-row { display: flex; gap: 6px; flex-wrap: wrap; }
 
 /* ---------- tables ---------- */
-.table-card { padding: 0; overflow: hidden; }
+.table-card { padding: 0; overflow: auto; }
+.split > * { min-width: 0; }
+.route-cell { cursor: pointer; color: var(--accent); font-weight: 600; overflow-wrap: anywhere; }
+table.data tr.clickable:hover .route-cell { color: #8cc4ff; }
 .table-card .empty { padding: 26px; }
 table.data { width: 100%; border-collapse: collapse; font-size: 13px; }
 table.data th {

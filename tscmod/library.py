@@ -43,7 +43,7 @@ def _expand_roots(roots: list[str]) -> list[tuple[Path, str]]:
     return candidates
 
 
-def discover(store, *, adopt: bool = False) -> dict:
+def discover(store, *, adopt: bool = False, match_mode: str = "content", owned: bool = False) -> dict:
     roots = config.parse_library_roots(store.get_setting("library_roots", "[]"))
     if not roots:
         return {
@@ -99,23 +99,32 @@ def discover(store, *, adopt: bool = False) -> dict:
 
         present = []
         conflicts = []
+        content_count = path_count = 0
         for item in mapped["files"]:
             target = item["target"]
             try:
                 dst = safe_join(root_path, target)
-                if not dst.is_file() or sha256_file(dst) != sha256_file(item["src"]):
+                if not dst.is_file():
                     continue
+                same_bytes = sha256_file(dst) == sha256_file(item["src"])
             except (OSError, UnsafePath):
+                continue
+            if not same_bytes and match_mode != "structure":
                 continue
             owner = owners.get(fold(target))
             if owner is not None and owner["mod_id"]:
                 conflicts.append(target)
                 continue
-            present.append((target, dst, owner))
+            if same_bytes:
+                content_count += 1
+            else:
+                path_count += 1
+            present.append((target, dst, owner, "content" if same_bytes else "path"))
         if not present:
             items.append({
                 "folder": str(mod_dir), "name": name, "status": "not-installed",
-                "found_files": 0, "planned_files": len(mapped["files"]),
+                "found_files": 0, "content_files": 0, "path_only_files": 0,
+                "planned_files": len(mapped["files"]),
             })
             continue
 
@@ -127,6 +136,8 @@ def discover(store, *, adopt: bool = False) -> dict:
             "version": meta.get("version", ""),
             "category": category,
             "found_files": len(present),
+            "content_files": content_count,
+            "path_only_files": path_count,
             "planned_files": len(mapped["files"]),
             "conflicts": len(conflicts),
             "readme": bool(readme),
@@ -145,23 +156,29 @@ def discover(store, *, adopt: bool = False) -> dict:
                 status="manual",
                 readme=readme["text"] if readme else "",
                 readme_name=readme["name"] if readme else "",
-                notes="Adopted from an existing library folder; files were already installed.",
+                notes=(
+                f"Adopted from an existing library folder (match: {match_mode}; "
+                + ("files are owned and removed on uninstall; the manager trash setting applies)." if owned
+                   else "files are reference-only and are kept on uninstall).")
+            ),
             )
             total_size = 0
             log_lines = []
-            for target, dst, _owner in present:
+            file_state = "installed" if owned else "preexisting"
+            for target, dst, _owner, kind in present:
                 try:
                     size = dst.stat().st_size
                     digest = sha256_file(dst)
                 except OSError:
                     continue
-                store.add_mod_file(mod_id, target, digest, size, "preexisting")
+                store.add_mod_file(mod_id, target, digest, size, file_state)
                 owners[fold(target)] = {
                     "mod_id": mod_id, "mod_name": meta.get("name") or name,
-                    "state": "preexisting", "mod_status": "manual",
+                    "state": file_state, "mod_status": "manual",
                 }
                 total_size += size
-                log_lines.append(f"[ADOPTED] {target}")
+                suffix = "" if kind == "content" else " (structure match; bytes differed)"
+                log_lines.append(f"[ADOPTED {kind}]{suffix} {target}")
             missing = [f["target"] for f in mapped["files"] if not (root_path / f["target"].replace("/", os.sep)).is_file()]
             for target in missing[:200]:
                 log_lines.append(f"[NOT IN GAME FOLDER] {target}")

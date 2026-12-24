@@ -105,7 +105,7 @@ def _walk_entries(root: Path) -> list[Entry]:
     return entries
 
 
-def _extract_zip(source: Path, dest: Path, *, encoding: str | None = None) -> ExtractResult:
+def _extract_zip(source: Path, dest: Path, *, encoding: str | None = None, password: str | None = None) -> ExtractResult:
     result = ExtractResult(kind="zip")
     dest.mkdir(parents=True, exist_ok=True)
     try:
@@ -114,11 +114,13 @@ def _extract_zip(source: Path, dest: Path, *, encoding: str | None = None) -> Ex
             entries = [i for i in archive.infolist() if not i.is_dir()]
             if len(entries) > 150_000 or sum(i.file_size for i in entries) > min(shutil.disk_usage(dest).free, 32 * 1024**3):
                 raise ValueError("Archive exceeds staging limits or available disk space.")
+            encrypted = any(info.flag_bits & 1 for info in entries)
+            if encrypted and not password:
+                raise ValueError("This package is key/password protected. Enter the vendor key and analyse again.")
+            pwd = password.encode("utf-8") if password else None
             known: dict[str, tuple[str, bool]] = {}
             planned = []
             for info in entries:
-                if info.flag_bits & 1:
-                    raise ValueError("Encrypted ZIP: extract it with the vendor-provided password first.")
                 mode = stat.S_IFMT(info.external_attr >> 16)
                 if mode not in (0, stat.S_IFREG):
                     raise ValueError("ZIP contains a non-regular file.")
@@ -134,45 +136,62 @@ def _extract_zip(source: Path, dest: Path, *, encoding: str | None = None) -> Ex
             for info, rel in planned:
                 target = dest.joinpath(*rel.split("/"))
                 target.parent.mkdir(parents=True, exist_ok=True)
-                with archive.open(info) as src, target.open("xb") as out:
-                    shutil.copyfileobj(src, out, length=1024 * 256)
+                try:
+                    with archive.open(info, pwd=pwd if info.flag_bits & 1 else None) as src, target.open("xb") as out:
+                        shutil.copyfileobj(src, out, length=1024 * 256)
+                except (RuntimeError, NotImplementedError) as exc:
+                    if encrypted:
+                        raise ValueError("Incorrect key/password, or the archive uses AES encryption not supported by the built-in ZIP reader.") from exc
+                    raise
                 result.entries.append(Entry(rel, str(target), info.file_size, info.filename))
     except (OSError, ValueError, RuntimeError, TypeError, LookupError, NotImplementedError, zipfile.BadZipFile) as exc:
         return ExtractResult(kind="zip", error=f"Cannot stage ZIP-compatible package: {exc}")
     return result
 
 
-def _extract_7z(source: Path, dest: Path, sevenzip: str) -> ExtractResult:
+def _extract_7z(source: Path, dest: Path, sevenzip: str, password: str | None = None) -> ExtractResult:
     dest.mkdir(parents=True, exist_ok=True)
+    command = [sevenzip, "x", "-y", "-bd", f"-o{str(dest)}"]
+    if password:
+        command.append(f"-p{password}")
+    command.append(str(source))
     try:
         proc = subprocess.run(
-            [sevenzip, "x", "-y", "-bd", f"-o{str(dest)}", str(source)],
-            capture_output=True,
-            text=True,
-            timeout=3600,
+            command, capture_output=True, text=True, timeout=3600,
+            stdin=subprocess.DEVNULL,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        return ExtractResult(kind="7z", error=f"7-Zip failed: {exc}")
+    except subprocess.TimeoutExpired:
+        # Do not include the command line: it may contain a vendor password.
+        return ExtractResult(kind="7z", error="7-Zip timed out while reading the package.")
+    except OSError as exc:
+        return ExtractResult(kind="7z", error=f"7-Zip could not be started: {exc.strerror or exc.__class__.__name__}")
     result = ExtractResult(kind="7z", entries=_walk_entries(dest))
-    if proc.returncode != 0 and not result.entries:
+    if proc.returncode >= 2 or (proc.returncode != 0 and not result.entries):
         detail = (proc.stderr or proc.stdout or "").strip().splitlines()
-        result.error = "7-Zip could not extract: " + (detail[-1] if detail else f"exit {proc.returncode}")
+        text = detail[-1] if detail else f"exit {proc.returncode}"
+        low = " ".join(detail).casefold()
+        if "wrong password" in low or "encrypted archive" in low or "password" in low:
+            result.error = ("Incorrect key/password for this package." if password
+                            else "This package is key/password protected. Enter the vendor key and analyse again.")
+        else:
+            result.error = "7-Zip could not extract: " + text
+        result.entries = []
     return result
 
 
-def extract_7z_generic(source: Path, dest: Path, sevenzip: str) -> ExtractResult:
+def extract_7z_generic(source: Path, dest: Path, sevenzip: str, *, password: str | None = None) -> ExtractResult:
     """Extract any 7-Zip-supported container (7z, rar, and unknown container
     formats such as non-zip .rdp variants)."""
-    return _extract_7z(source, dest, sevenzip)
+    return _extract_7z(source, dest, sevenzip, password)
 
 
-def extract_zip_to(source: Path, dest: Path, *, encoding: str | None = None) -> ExtractResult:
-    return _extract_zip(source, dest, encoding=encoding)
+def extract_zip_to(source: Path, dest: Path, *, encoding: str | None = None, password: str | None = None) -> ExtractResult:
+    return _extract_zip(source, dest, encoding=encoding, password=password)
 
 
-def extract_exe_with_7z(source: Path, dest: Path, sevenzip: str) -> ExtractResult:
-    result = _extract_7z(source, dest, sevenzip)
+def extract_exe_with_7z(source: Path, dest: Path, sevenzip: str, *, password: str | None = None) -> ExtractResult:
+    result = _extract_7z(source, dest, sevenzip, password)
     result.kind = "exe-unpacked"
     return result
 

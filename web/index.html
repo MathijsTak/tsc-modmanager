@@ -24,7 +24,6 @@
       <button class="nav-item" data-tab="routes"><span>⌖</span> Routes &amp; dependents</button>
       <button class="nav-item" data-tab="missing"><span>⚠</span> Missing assets <span id="nav-missing-badge" class="nav-badge hidden">0</span></button>
       <button class="nav-item" data-tab="keys"><span>🔑</span> License keys</button>
-      <button class="nav-item" data-tab="updates"><span>⟳</span> Updates <span id="nav-updates-badge" class="nav-badge hidden">0</span></button>
       <button class="nav-item" data-tab="settings"><span>⚙</span> Settings</button>
       <button class="nav-item" data-tab="activity"><span>≡</span> Activity</button>
     </nav>
@@ -101,6 +100,9 @@
           <button class="btn" id="install-browse">Browse…</button>
           <button class="btn btn-primary" id="install-analyze">Analyse</button>
         </div>
+        <div class="row" style="margin-top:8px">
+          <input id="install-password" type="password" autocomplete="off" placeholder="Vendor key / archive password — asked before analysis when the package needs one">
+        </div>
         <details class="help"><summary>Advanced mapping and ZIP encoding</summary>
           <label class="field">Explicit destination prefix (optional)<input id="install-target" placeholder="Assets/Provider/Product or Content/Routes/route-id"></label>
           <label class="field">Wrapper to strip (optional)<input id="install-wrapper" placeholder="Wrapper/RailWorks/"></label>
@@ -165,11 +167,20 @@
     <section id="tab-missing" class="tab">
       <div class="toolbar">
         <input id="missing-search" type="search" placeholder="Filter missing assets…">
+        <select id="missing-scenario-filter" style="max-width:320px"><option value="">All scenarios</option></select>
         <button class="btn" id="missing-refresh">Refresh</button>
       </div>
       <div class="card table-card">
+        <div class="card-head" style="padding:14px 18px 0"><h2>Missing by scenario</h2></div>
         <table class="data">
-          <thead><tr><th>Asset</th><th>Provider / Product</th><th>State</th><th>Referenced by</th><th class="num">Refs</th><th></th></tr></thead>
+          <thead><tr><th>Scenario</th><th>Route</th><th class="num">Missing assets</th><th></th></tr></thead>
+          <tbody id="missing-scenario-body"></tbody>
+        </table>
+        <div id="missing-scenario-empty" class="empty hidden">No scenario-level missing assets. Scan scenarios from the Scanner tab to get exact scenario attribution.</div>
+      </div>
+      <div class="card table-card">
+        <table class="data">
+          <thead><tr><th>Asset</th><th>Provider / Product</th><th>State</th><th>Route / scenario</th><th class="num">Refs</th><th></th></tr></thead>
           <tbody id="missing-body"></tbody>
         </table>
         <div id="missing-empty" class="empty hidden">Nothing missing. All scanned route references resolve.</div>
@@ -205,40 +216,6 @@
       </div>
     </section>
 
-    <section id="tab-updates" class="tab">
-      <div class="card">
-        <div class="card-head"><h2>Check for updates</h2></div>
-        <p class="muted small">Point to a manifest JSON describing newer mod versions. Installed mods are matched by provider/product or name; a newer version or a different source archive checksum is flagged. Download the update from the vendor yourself, then preview the local file.</p>
-        <div class="row">
-          <input id="updates-manifest" type="text" placeholder="C:\Mods\manifest.json">
-          <button class="btn" id="updates-browse">Browse…</button>
-          <button class="btn btn-primary" id="updates-check">Check now</button>
-        </div>
-        <details class="help">
-          <summary>Manifest example</summary>
-<pre>{
-  "mods": [
-    {
-      "name": "My Route",
-      "provider": "MyProvider",
-      "product": "MyRoute",
-      "version": "1.3.0",
-      "sha256": "",
-      "url": "file:///C:/Mods/MyRoute-1.3.zip"
-    }
-  ]
-}</pre>
-        </details>
-      </div>
-      <div class="card table-card">
-        <table class="data">
-          <thead><tr><th>Mod</th><th>Installed</th><th>Available</th><th>Source</th><th></th></tr></thead>
-          <tbody id="updates-body"></tbody>
-        </table>
-        <div id="updates-empty" class="empty hidden">No updates flagged. Run a check with a manifest.</div>
-      </div>
-    </section>
-
     <section id="tab-settings" class="tab">
       <div class="grid-2">
         <div class="card">
@@ -250,7 +227,7 @@
           <label class="field">Library roots — one folder per line (parent containing payware/ and freeware/, or one folder of mods)
             <textarea id="set-libs" rows="4" placeholder="C:\TSC\Mods&#10;D:\TSC\payware"></textarea>
           </label>
-          <label class="field">Optional 7-Zip location (reference only; unpack externally)
+          <label class="field">7-Zip executable (used to read EXE installer contents and protected packages)
             <div class="row"><input id="set-7z" type="text"><button class="btn" data-browse="file" data-target="set-7z">Browse…</button></div>
           </label>
           <label class="field">Scanner state file (TscRouteScanner state.json)

@@ -95,6 +95,7 @@ def analyze(store, source: str, *, overrides: dict | None = None) -> dict:
 
     kind = _source_kind(source)
     source_sha = ""
+    package_key = str(overrides.get("password") or "") or None
 
     if kind == "dir":
         entries = folder_entries(Path(source))
@@ -102,7 +103,7 @@ def analyze(store, source: str, *, overrides: dict | None = None) -> dict:
     else:
         source_sha = sha256_file(source)
         if kind == "zip":
-            result = extract_zip_to(Path(source), extract_dir, encoding=overrides.get("zip_encoding") or None)
+            result = extract_zip_to(Path(source), extract_dir, encoding=overrides.get("zip_encoding") or None, password=package_key)
             entries = result.entries
             warnings.extend(result.warnings)
             effective_kind = Path(source).suffix.casefold().lstrip(".") or "zip"
@@ -112,6 +113,28 @@ def analyze(store, source: str, *, overrides: dict | None = None) -> dict:
         elif kind == "exe" and Path(source).suffix.casefold() == ".exe":
             entries = []
             effective_kind = "exe"
+            sevenzip = config.find_sevenzip(store)
+            if sevenzip:
+                result = extract_exe_with_7z(Path(source), extract_dir, sevenzip, password=package_key)
+                warnings.extend(result.warnings)
+                if result.error:
+                    if "password" in result.error.casefold() or "encrypted" in result.error.casefold():
+                        shutil.rmtree(token_dir, ignore_errors=True)
+                        raise ValueError(result.error)
+                    warnings.append(result.error)
+                elif result.entries and has_payload_tree(result.entries):
+                    entries = result.entries
+                    effective_kind = "exe-unpacked"
+                    warnings.append(
+                        "Installer payload was read with 7-Zip and will be installed as files; the vendor installer will NOT run. "
+                        "Registry entries, license/serial steps and installer dependencies are skipped."
+                    )
+                    if package_key:
+                        warnings.append("The supplied key/password was used only to read this package; it is not stored.")
+                else:
+                    entries = []
+            else:
+                warnings.append("7-Zip is not configured, so the EXE can only be launched in run-and-capture mode. Set 7-Zip in Settings to scan the installer contents.")
         else:
             shutil.rmtree(token_dir, ignore_errors=True)
             raise ValueError("Format not verified. Extract it using the vendor’s instructions, then choose the extracted folder. For a native RWP, use RailWorks Utilities if direct preview fails.")
@@ -131,13 +154,26 @@ def analyze(store, source: str, *, overrides: dict | None = None) -> dict:
         nested_dir = token_dir / f"nested{nested_depth}"
         child_kind = sniff(child.src)
         if child_kind == "zip":
-            result = extract_zip_to(Path(child.src), nested_dir, encoding=overrides.get("zip_encoding") or None)
+            result = extract_zip_to(Path(child.src), nested_dir, encoding=overrides.get("zip_encoding") or None, password=package_key)
             if result.error:
                 shutil.rmtree(token_dir, ignore_errors=True)
                 raise ValueError(result.error)
             entries = result.entries
             effective_kind = Path(child.rel).suffix.casefold().lstrip(".")
         elif child_kind == "exe" and Path(child.rel).suffix.casefold() == ".exe":
+            sevenzip = config.find_sevenzip(store)
+            if sevenzip:
+                result = extract_exe_with_7z(Path(child.src), nested_dir, sevenzip, password=package_key)
+                if result.error:
+                    if "password" in result.error.casefold() or "encrypted" in result.error.casefold():
+                        shutil.rmtree(token_dir, ignore_errors=True)
+                        raise ValueError(result.error)
+                    warnings.append(result.error)
+                if result.entries and has_payload_tree(result.entries):
+                    entries = result.entries
+                    effective_kind = "exe-unpacked"
+                    warnings.append("Nested installer payload was read with the supplied key/password. The key is not stored.")
+                    continue
             source = child.src
             effective_kind, entries = "exe", []
             break
@@ -536,7 +572,10 @@ def commit(store, token: str, overrides: dict | None = None) -> dict:
                 continue
 
             # Back up the file being replaced (only the first time for this mod/path).
-            if fold(target) not in backup_rows and not (same_owner and owner["state"] == "installed"):
+            # Owned adopted files came from the user's existing install and have no
+            # package source to recover from, so always back them up on update.
+            adopted_owned = bool(same_owner and owner and existing_mod and existing_mod.get("source_type") == "folder-manual")
+            if fold(target) not in backup_rows and (adopted_owned or not (same_owner and owner["state"] == "installed")):
                 backup_path = _backup_destination(mod_id, target)
                 try:
                     backup_path.parent.mkdir(parents=True, exist_ok=True)

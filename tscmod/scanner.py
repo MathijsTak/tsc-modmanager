@@ -314,6 +314,7 @@ def build_overview(store, root: str | None = None, *, include_asset_details=Fals
     for scan in scans:
         route_scans.setdefault(scan["route_id"], []).append(scan)
         route_kinds.setdefault(scan["route_id"], set()).add(scan["kind"])
+    route_display = {rid: (_route_display_name(root, rid) or rid) for rid in route_scans}
 
     def has_detailed(route_id: str) -> bool:
         return bool(route_kinds.get(route_id, set()) & {0, 1})
@@ -361,6 +362,7 @@ def build_overview(store, root: str | None = None, *, include_asset_details=Fals
                 "ref_count": 0,
                 "routes": set(),
                 "scenarios": set(),
+                "scopes": {},
             }
             asset_details[key] = detail
         # A row for the same asset in another scan may have a better owner state.
@@ -375,6 +377,14 @@ def build_overview(store, root: str | None = None, *, include_asset_details=Fals
             route_assets.setdefault(row["route_id"], set()).add(key)
         if row["scenario_id"]:
             detail["scenarios"].add(row["scenario_id"])
+        scope_key = (row["route_id"], row["scenario_id"] if row["kind"] == 1 else "", row["kind"] == 2)
+        detail["scopes"].setdefault(scope_key, {
+            "route_id": row["route_id"],
+            "route_name": route_display.get(row["route_id"], row["route_id"]),
+            "scenario_id": row["scenario_id"] if row["kind"] == 1 else "",
+            "scope_name": row["scope_name"],
+            "aggregate": row["kind"] == 2,
+        })
 
         route_key = (row["scan_key"], key)
         if route_key in seen_assets:
@@ -405,6 +415,7 @@ def build_overview(store, root: str | None = None, *, include_asset_details=Fals
                 "ref_count": detail["ref_count"],
                 "routes": sorted(detail["routes"]),
                 "scenarios": sorted(detail["scenarios"]),
+                "scopes": sorted(detail["scopes"].values(), key=lambda x: (x["route_name"].casefold(), x["aggregate"], x["scenario_id"].casefold())),
             })
 
     missing_by_route = {}
@@ -418,7 +429,7 @@ def build_overview(store, root: str | None = None, *, include_asset_details=Fals
         assets_for_route = route_assets.get(route_id, set())
         return {
             "route_id": route_id,
-            "name": _route_display_name(root, route_id) or route_id,
+            "name": route_display.get(route_id) or route_id,
             "scans": [
                 {
                     "id": s["id"],
