@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import datetime as _dt
 import json
+import os
 import sqlite3
 import threading
 from contextlib import contextmanager
@@ -126,6 +127,11 @@ class Store:
         self._lock = threading.RLock()
         self._conn = sqlite3.connect(str(self.path), check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
+        if os.name != "nt":
+            try:
+                os.chmod(self.path, 0o600)
+            except OSError:
+                pass
         with self._lock:
             self._conn.executescript(SCHEMA)
             self._conn.commit()
@@ -165,6 +171,10 @@ class Store:
         for row in self._conn.execute("SELECT key,value FROM settings"):
             result[row["key"]] = row["value"]
         return result
+
+    def stored_settings(self) -> dict[str, str]:
+        """Only settings explicitly saved in this database (no defaults)."""
+        return {row["key"]: row["value"] for row in self._conn.execute("SELECT key,value FROM settings")}
 
     def int_setting(self, key: str) -> int:
         try:

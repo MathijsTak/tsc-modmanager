@@ -18,6 +18,7 @@
     </div>
     <nav id="nav">
       <button class="nav-item active" data-tab="dashboard"><span>◈</span> Dashboard</button>
+      <button class="nav-item" data-tab="fresh"><span>✦</span> Fresh Start</button>
       <button class="nav-item" data-tab="mods"><span>▤</span> Installed mods</button>
       <button class="nav-item" data-tab="install"><span>＋</span> Install package</button>
       <button class="nav-item" data-tab="scanner"><span>⌕</span> Scanner</button>
@@ -69,6 +70,39 @@
       <div class="card">
         <div class="card-head"><h2>Recent activity</h2></div>
         <div id="dash-activity"></div>
+      </div>
+    </section>
+
+    <section id="tab-fresh" class="tab">
+      <div class="card">
+        <div class="card-head">
+          <h2>Clean setup checklist</h2>
+          <span id="fresh-mode-pill" class="pill pill-muted">Fresh Start: —</span>
+        </div>
+        <p>Use this checklist for a clean reinstall or a fresh mod database. It is a guide, not a gate — every other tab stays usable before the checklist is complete.</p>
+        <p class="muted">The Adopt library tools are optional and can be skipped for a fresh install. They only help track payware or freeware mods that were already in the game folder before you started using the manager.</p>
+        <div id="fresh-notice"></div>
+        <div class="btn-row" style="margin-top:12px">
+          <button id="fresh-reset-btn" class="btn btn-danger">Fresh Start reset…</button>
+          <button id="fresh-refresh" class="btn">Refresh checklist</button>
+        </div>
+      </div>
+      <div class="card">
+        <div class="card-head">
+          <h2 id="fresh-checklist-title">Setup checklist</h2>
+          <span id="fresh-progress" class="muted small"></span>
+        </div>
+        <ol id="fresh-checklist" class="checklist" role="list" aria-labelledby="fresh-checklist-title"></ol>
+        <div id="fresh-checklist-empty" class="empty hidden">The server did not return a checklist. Use “Refresh checklist” or check the server version.</div>
+      </div>
+      <div class="card">
+        <div class="card-head"><h2>Manager data</h2></div>
+        <dl class="kv">
+          <dt>Data directory</dt><dd id="fresh-data-dir" class="mono"></dd>
+          <dt>Database</dt><dd id="fresh-db-path" class="mono"></dd>
+        </dl>
+        <p class="muted small">Reset archives and replaces only manager data in this directory. It does not uninstall or delete game files, and the RailWorks folder is never touched. Archives stay until you remove them.</p>
+        <div id="fresh-result"></div>
       </div>
     </section>
 
@@ -267,11 +301,11 @@
   </main>
 </div>
 
-<div id="modal" class="modal hidden">
+<div id="modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="modal-title">
   <div class="modal-box">
     <div class="modal-head">
       <h2 id="modal-title"></h2>
-      <button class="btn btn-ghost" id="modal-close">✕</button>
+      <button class="btn btn-ghost" id="modal-close" aria-label="Close dialog">✕</button>
     </div>
     <div id="modal-body" class="modal-body"></div>
   </div>

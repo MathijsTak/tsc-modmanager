@@ -6,6 +6,7 @@ import os
 import re
 import stat
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
 
 APP_NAME = "TscModManager"
@@ -22,6 +23,7 @@ DEFAULTS: dict[str, str] = {
     "trash_on_uninstall": "1",
     "exe_timeout": "3600",
     "overwrite_on_install": "0",
+    "fresh_start": "0",
 }
 
 
@@ -37,11 +39,56 @@ def data_dir() -> Path:
     else:
         path = Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local" / "share")) / "tsc-mod-manager"
     path.mkdir(parents=True, exist_ok=True)
+    if os.name != "nt":
+        try:
+            os.chmod(path, 0o700)
+        except OSError:
+            pass
     return path
 
 
 def db_path() -> Path:
     return data_dir() / "modmanager.db"
+
+
+def data_parent() -> Path:
+    """Parent folder under which data directories (including fresh ones) live."""
+    override = os.environ.get("TSCMM_DATA")
+    if override:
+        return Path(override).expanduser().absolute().parent
+    if os.name == "nt":
+        base = os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
+        return Path(base)
+    if sys.platform == "darwin":
+        return Path.home() / "Library" / "Application Support"
+    return Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local" / "share"))
+
+
+def fresh_data_dir(parent: str | Path | None = None, *, now: datetime | None = None) -> Path:
+    """Create and return a unique timestamped Fresh Start data directory.
+
+    The name is ``TscModManager-Fresh-YYYYMMDD-HHMMSS`` (UTC). If that directory
+    already exists (for example two launches in the same second), ``-2``, ``-3``
+    and so on are appended. Raises OSError when the directory cannot be created.
+    """
+    base_parent = Path(parent).expanduser() if parent not in (None, "") else data_parent()
+    stamp = (now or datetime.now(timezone.utc)).astimezone(timezone.utc).strftime("%Y%m%d-%H%M%S")
+    base_parent.mkdir(parents=True, exist_ok=True)
+    base_name = f"{APP_NAME}-Fresh-{stamp}"
+    for suffix in range(0, 1000):
+        name = base_name if suffix == 0 else f"{base_name}-{suffix + 1}"
+        candidate = base_parent / name
+        try:
+            candidate.mkdir()
+        except FileExistsError:
+            continue
+        if os.name != "nt":
+            try:
+                os.chmod(candidate, 0o700)
+            except OSError:
+                pass
+        return candidate
+    raise OSError(f"Could not create a unique fresh data directory under {base_parent}")
 
 
 def staging_dir() -> Path:

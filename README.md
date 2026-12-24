@@ -35,6 +35,59 @@ run-and-capture mode. For an unknown `.rdp` variant, confirm the extension or
 provide a non-sensitive sample before assuming support. Unpack multiple nested
 packages separately and preview them one at a time.
 
+## Fresh Start
+
+Use Fresh Start for a clean RailWorks install or when you want a new, empty
+mod database. It starts the app with a fresh, empty database and does not
+reuse or modify an existing manager data directory.
+
+- Launch with **`TSC-ModManager-Fresh.bat`** or `python app.py --fresh`. Either
+  creates a new data directory named `TscModManager-Fresh-YYYYMMDD-HHMMSS`
+  (UTC) under the normal data parent (on Windows, `%LOCALAPPDATA%`) and points
+  the app at it. A same-second collision gets a unique suffix instead of
+  reusing an existing directory. The new directory starts with an empty
+  `modmanager.db` and `fresh_start=1` in its settings. If you also pass
+  `--data "C:\path"`, that path is used as the parent, never as the target
+  directory itself. `TSC-ModManager.bat --fresh` works too, because
+  `TSC-ModManager.bat` forwards its extra arguments to `app.py`.
+- The **Fresh Start** tab shows a clean-setup checklist computed from the
+  current state: RailWorks root valid, baseline scan done, package library
+  configured, no legacy adopted mods, and first package installed. Each item
+  links to the relevant tab or action (**Settings**, **Scanner**, **Install
+  package**). The checklist is a guide, not a gate; the normal tabs remain
+  usable before it is complete.
+- **Adoption tools are optional.** For a fresh install you can skip **Adopt
+  library mods** and the other adoption tools.
+- **Fresh Start reset** archives the current manager data only: `modmanager.db`,
+  `staging/`, `backups/` and `trash/` are moved into `data/archive-<timestamp>/`
+  (absent folders are skipped), then a fresh empty database is created with
+  `fresh_start=1`. Archives are kept until you remove them yourself; the app
+  never deletes them. Reset never touches, uninstalls or deletes game files
+  under RailWorks. Reset is refused with an error if the manager data
+  directory overlaps the RailWorks folder (the same path, or one inside the
+  other), so archives are never written into the game tree.
+- **Archives may contain secrets:** each `data/archive-*` folder holds a full
+  copy of the previous SQLite database, including any plaintext license keys
+  and settings stored at the time of the reset. Keep archives private and
+  local (not in shared or synced folders), and delete them manually when they
+  are no longer needed.
+- The reset modal requires typing exactly `FRESH` (case-sensitive). **Keep
+  settings** and **Keep keys** are optional and off by default; when off, the
+  prior settings or license keys remain only in the archive. A reset is
+  refused with an error while a scan is running.
+- **Not yet verified here:** the `.bat` launchers and Fresh Start flow have not
+  been run on Windows. Check them there with a disposable RailWorks tree,
+  synthetic packages and dummy keys only.
+
+### Running the tests
+
+- Full Python suite:
+  `python3 -m unittest discover -s tests -q`
+- GUI smoke test: `node tests/gui-smoke.cjs`. It requires `linkedom` via
+  `NODE_PATH` (point it at a directory that has `linkedom` installed) or an
+  installed dependency in the repo. This is a DOM/API smoke test, not a
+  browser render check.
+
 ## Library, routes, updates and keys
 
 - **Existing library:** Enter one library root per line in **Settings**, for

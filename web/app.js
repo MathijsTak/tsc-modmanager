@@ -10,8 +10,8 @@ const banner = (text, tone='warn') => `<div class="banner banner-${tone}">${esc(
 const empty = text => `<div class="empty">${esc(text)}</div>`;
 const table = (cols, rows) => `<div class="files-scroll"><table class="data"><thead><tr>${cols.map(c=>`<th>${esc(c)}</th>`).join('')}</tr></thead><tbody>${rows.map(row=>`<tr>${row.map(c=>`<td>${c}</td>`).join('')}</tr>`).join('')}</tbody></table></div>`;
 const status = s => pill(s, ({installed:'ok',manual:'purple',partial:'warn',missing:'bad',damaged:'bad',ok:'ok',removed:'muted',matched:'accent'})[s] || 'muted');
-const titles = {dashboard:['Dashboard','Installation and dependency status'], mods:['Installed mods','Verify files, review route usage, and manage installations'], install:['Install package','Review the file plan before changing RailWorks'], scanner:['Scanner','Scan RailWorks routes and scenarios from the GUI'],routes:['Routes & dependents','Imported scans are not a guarantee that a route will run'], missing:['Missing assets','Find unresolved blueprint references in saved scans'], keys:['License keys','For use in the vendor’s installer'], settings:['Settings','Choose the local game and library folders'], activity:['Activity','Recent manager operations']};
-const state = {tab:'dashboard', plan:null, mods:[], routes:[], missing:[], keys:[], update:null, cfg:null, scanRoutes:[], missingGroups:[], missingScenarioFilter:'', selectedRoute:''};
+const titles = {dashboard:['Dashboard','Installation and dependency status'], fresh:['Fresh Start','Clean setup checklist and manager data reset'], mods:['Installed mods','Verify files, review route usage, and manage installations'], install:['Install package','Review the file plan before changing RailWorks'], scanner:['Scanner','Scan RailWorks routes and scenarios from the GUI'],routes:['Routes & dependents','Imported scans are not a guarantee that a route will run'], missing:['Missing assets','Find unresolved blueprint references in saved scans'], keys:['License keys','For use in the vendor’s installer'], settings:['Settings','Choose the local game and library folders'], activity:['Activity','Recent manager operations']};
+const state = {tab:'dashboard', plan:null, mods:[], routes:[], missing:[], keys:[], update:null, cfg:null, scanRoutes:[], missingGroups:[], missingScenarioFilter:'', selectedRoute:'', freshStart:false, launchedWithFresh:false, checklist:[], freshResult:null};
 function toast(text, kind='ok') {const node=document.createElement('div'); node.className=`toast ${kind}`; node.setAttribute('role','status'); node.textContent=text; $('toasts').append(node); setTimeout(()=>node.remove(),6500);}
 async function api(path, body, method=body===undefined?'GET':'POST') {
   const opts={method,headers:{'X-TSC-Local':'1'}};
@@ -20,9 +20,21 @@ async function api(path, body, method=body===undefined?'GET':'POST') {
 }
 function run(button, fn) {return async (...args)=>{if(button?.disabled)return; if(button)button.disabled=true; try {await fn(...args);}catch(e){toast(e.message,'err');}finally{if(button)button.disabled=false;}};}
 function click(id, fn){const b=$(id);b.addEventListener('click',run(b,fn));}
-function modal(title,html){$('modal-title').textContent=title;$('modal-body').innerHTML=html;$('modal').classList.remove('hidden');$('modal-close').focus();}
+let modalReturnFocus=null;
+function modal(title,html,returnFocus){
+  if($('modal').classList.contains('hidden')) modalReturnFocus=returnFocus||document.activeElement||null;
+  $('modal-title').textContent=title;$('modal-body').innerHTML=html;$('modal').classList.remove('hidden');$('modal-close').focus();
+}
 let modalCancel=null;
-function closeModal(){$('modal').classList.add('hidden');$('modal-body').replaceChildren();const cancel=modalCancel;modalCancel=null;if(cancel)cancel();}
+let freshResetPending=false;
+function closeModal(force){
+  if(freshResetPending&&!force)return;
+  const wasOpen=!$('modal').classList.contains('hidden');
+  $('modal').classList.add('hidden');$('modal').removeAttribute('aria-busy');$('modal-body').replaceChildren();
+  const cancel=modalCancel;modalCancel=null;if(cancel)cancel();
+  const target=modalReturnFocus;modalReturnFocus=null;
+  if(wasOpen&&target&&target.isConnected&&typeof target.focus==='function')target.focus();
+}
 function shut(){closeModal();}
 function action(id, fn){$(id).addEventListener('click',e=>{const b=e.target.closest('[data-act]');if(b)void run(b,()=>fn(b.dataset.act,b.dataset.id,b))();});}
 function search(rows, id, keys){const q=val(id).toLowerCase();return q?rows.filter(r=>keys.some(k=>String(r[k]??'').toLowerCase().includes(q))):rows;}
@@ -30,6 +42,11 @@ function rows(id, emptyId, data, render){$(id).innerHTML=data.map(render).join('
 function activity(items){return items.map(x=>`<tr><td>${esc(x.ts)}</td><td>${pill(x.level,x.level==='warn'?'warn':'muted')}</td><td>${esc(x.action)}</td><td>${esc(x.detail)}</td></tr>`).join('');}
 async function refresh(){
   const d=await api('state'); const s=d.summary; state.cfg=d.config;
+  const settings=d.config?.settings||{};
+  state.freshStart=typeof d.fresh_start==='boolean'?d.fresh_start:(d.fresh_start===1||settings.fresh_start==='1'||settings.fresh_start===true);
+  state.launchedWithFresh=s.launched_with_fresh===true;
+  const rawChecklist=d.checklist!==undefined?d.checklist:(d.config?.checklist!==undefined?d.config.checklist:[]);
+  state.checklist=Array.isArray(rawChecklist)?rawChecklist:(rawChecklist&&typeof rawChecklist==='object'?Object.entries(rawChecklist).map(([id,v])=>({id,...(v||{})})):[]);
   const root=$('root-pill'),rs=s.root_status||{};root.className=`pill pill-${rs.valid?'ok':'warn'}`;root.textContent=rs.valid?`RailWorks: ${String(s.root).split(/[\\/]/).filter(Boolean).pop()||'selected'}`:rs.configured?'RailWorks path invalid':'RailWorks not set';root.title=(rs.message||'')+(s.root?`\n${s.root}`:'');
   $('scanner-pill').textContent=`Scanner: ${fmt(s.scanner_scans)} saved scans`;
   for(const [id,n] of [['missing',s.missing_assets]]){const el=$(`nav-${id}-badge`);if(el){el.textContent=n;el.classList.toggle('hidden',!n);}}
@@ -37,11 +54,115 @@ async function refresh(){
   $('dash-activity').innerHTML=d.activity.length?`<table class="data"><tbody>${activity(d.activity.slice(0,6))}</tbody></table>`:empty('No activity yet.');
   $('broken-routes-count').textContent=`${s.routes_broken} with missing assets`;
   $('broken-routes').innerHTML=s.scanner_scans?(s.routes_broken?'<p>Open Routes to review missing dependencies.</p>':empty('No missing assets in the saved scans.')):empty('Use the Scanner tab to scan RailWorks routes, or import scanner results in Settings.');
+  renderFresh();
 }
 async function tab(name){
   state.tab=name; document.querySelectorAll('.tab').forEach(e=>e.classList.toggle('active',e.id===`tab-${name}`));document.querySelectorAll('[data-tab]').forEach(e=>e.classList.toggle('active',e.dataset.tab===name));
   [$('page-title').textContent,$('page-sub').textContent]=titles[name];
-  if(name==='mods')await loadMods(); if(name==='scanner')await loadScanner(); if(name==='routes')await loadRoutes();if(name==='missing')await loadMissing();if(name==='keys')await loadKeys();if(name==='settings'){if(!state.cfg)await refresh();settings();}if(name==='activity')$('activity-body').innerHTML=activity((await api('activity')).activity);if(name==='dashboard')await refresh();
+  if(name==='fresh')await refresh(); if(name==='mods')await loadMods(); if(name==='scanner')await loadScanner(); if(name==='routes')await loadRoutes();if(name==='missing')await loadMissing();if(name==='keys')await loadKeys();if(name==='settings'){if(!state.cfg)await refresh();settings();}if(name==='activity')$('activity-body').innerHTML=activity((await api('activity')).activity);if(name==='dashboard')await refresh();
+}
+const FRESH_TABS=['dashboard','fresh','mods','install','scanner','routes','missing','keys','settings','activity'];
+const FRESH_DEFAULT_TARGET={railworks_root_valid:'settings',baseline_scan_done:'scanner',library_root_configured:'settings',no_legacy_adopted_mods:'mods',first_package_installed:'install'};
+const FRESH_ACTIONS={railworks_root_valid:'Open Settings',baseline_scan_done:'Open Scanner',library_root_configured:'Open Settings',no_legacy_adopted_mods:'Review mods',first_package_installed:'Install package'};
+const FRESH_TARGET_ACTIONS={settings:'Open Settings',scanner:'Open Scanner',install:'Install package',mods:'View installed mods'};
+function freshTarget(item){
+  const raw=String(item.target||FRESH_DEFAULT_TARGET[item.id]||'dashboard').toLowerCase();
+  if(raw==='library')return 'settings';
+  return FRESH_TABS.includes(raw)?raw:'dashboard';
+}
+function freshActionLabel(item,target){return FRESH_ACTIONS[item.id]||FRESH_TARGET_ACTIONS[target]||'Open tab';}
+function renderFresh(){
+  const resolved=state.cfg?.resolved||{};
+  const mode=$('fresh-mode-pill');
+  mode.className=`pill pill-${state.launchedWithFresh||state.freshStart?'accent':'muted'}`;
+  mode.textContent=state.launchedWithFresh?'Launched with --fresh':(state.freshStart?'Fresh Start data active (clean database)':'Standard data');
+  $('fresh-data-dir').textContent=resolved.data_dir||'Unknown';
+  $('fresh-db-path').textContent=resolved.db_path||'Unknown';
+  const items=state.checklist||[];
+  const done=items.filter(x=>x&&x.done).length;
+  $('fresh-progress').textContent=items.length?`${done} of ${items.length} complete`:'';
+  $('fresh-checklist').innerHTML=items.map(x=>{
+    const target=freshTarget(x),label=freshActionLabel(x,target);
+    const text=x.label||x.id||'Checklist step';
+    return `<li class="checklist-item${x.done?' done':''}"><span class="checklist-state">${pill(x.done?'Done':'Pending',x.done?'ok':'warn')}</span><span class="checklist-label">${esc(text)}</span><button class="btn btn-small" data-act="goto" data-id="${esc(target)}" data-item-id="${esc(x.id||'')}" aria-label="${esc(label+': '+text)}">${esc(label)}</button></li>`;
+  }).join('');
+  $('fresh-checklist-empty').classList.toggle('hidden',!!items.length);
+  $('fresh-notice').innerHTML=items.length&&done===items.length?banner('All checklist steps are complete. You can keep using the other tabs, or reset manager data for another clean start.','ok'):'';
+  const r=state.freshResult;
+  $('fresh-result').innerHTML=r?`<div class="banner banner-ok"><span role="status"><b>Reset complete.</b> Manager data was archived to <span class="mono">${esc(r.archive_path||'')}</span>. New database: <span class="mono">${esc(r.database_path||'')}</span>. Kept settings: ${r.kept_settings?'yes':'no'}. Kept license keys: ${r.kept_keys?'yes':'no'}.</span> ${btn('Dismiss','dismiss-result','')}</div>`:'';
+}
+async function gotoFreshTarget(id,itemId){
+  const target=freshTarget({target:id});
+  await tab(target);
+  const focusMap={settings:'set-root',scanner:'scan-start',install:'install-source',mods:'mods-search'};
+  const itemFocus={railworks_root_valid:'set-root',library_root_configured:'set-libs'};
+  const focusId=itemFocus[itemId]||focusMap[target];
+  const el=focusId?$(focusId):null;
+  if(el&&!el.disabled&&typeof el.focus==='function')el.focus();
+}
+function freshSubmitState(){
+  const submit=$('fresh-submit');if(!submit)return;
+  submit.disabled=freshResetPending||$('fresh-confirm').value!=='FRESH';
+}
+function openFreshReset(){
+  freshResetPending=false;
+  state.freshResult=null;renderFresh();
+  $('modal').removeAttribute('aria-busy');$('modal-close').disabled=false;
+  modal('Fresh Start reset',`
+    <div class="banner banner-bad"><b>This is not an uninstall.</b> Reset archives manager data only and does <b>not</b> uninstall or delete game files. Nothing in the RailWorks folder is changed.</div>
+    <p>The current manager database, staging area, backups and trash are moved into a new <code>archive-&lt;timestamp&gt;</code> folder inside the data directory. A fresh empty database is then created. Archived data is kept until you remove it yourself.</p>
+    <label class="field" for="fresh-confirm">Type <b>FRESH</b> (uppercase) to confirm
+      <input id="fresh-confirm" type="text" autocomplete="off" autocapitalize="characters" spellcheck="false" aria-describedby="fresh-confirm-hint">
+    </label>
+    <p id="fresh-confirm-hint" class="muted small">The confirmation is case-sensitive and must match exactly.</p>
+    <label class="check"><input type="checkbox" id="fresh-keep-settings"> Keep settings (carry over current settings; fresh-start remains set)</label>
+    <label class="check"><input type="checkbox" id="fresh-keep-keys"> Keep license keys (carry over stored keys into the new database)</label>
+    <div id="fresh-error" class="banner banner-bad hidden" role="alert"></div>
+    <div class="btn-row" style="margin-top:14px">
+      <button class="btn btn-danger" id="fresh-submit" disabled>Archive data and reset</button>
+      <button class="btn" id="fresh-cancel">Cancel</button>
+    </div>`,$('fresh-reset-btn'));
+  $('fresh-confirm').focus();
+  $('fresh-confirm').addEventListener('input',freshSubmitState);
+  $('fresh-confirm').addEventListener('keydown',e=>{if(e.key==='Enter'){e.preventDefault();if(!$('fresh-submit').disabled)$('fresh-submit').click();}});
+  $('fresh-submit').addEventListener('click',()=>{void submitFreshReset();});
+  $('fresh-cancel').addEventListener('click',shut);
+}
+async function submitFreshReset(){
+  if(freshResetPending)return;
+  const confirm=$('fresh-confirm').value;
+  if(confirm!=='FRESH')return;
+  const err=$('fresh-error'),submit=$('fresh-submit'),cancel=$('fresh-cancel'),closeBtn=$('modal-close');
+  freshResetPending=true;
+  state.freshResult=null;renderFresh();
+  err.textContent='';err.classList.add('hidden');
+  freshSubmitState();
+  submit.setAttribute('aria-busy','true');submit.textContent='Resetting…';
+  $('modal').setAttribute('aria-busy','true');
+  if(cancel)cancel.disabled=true;
+  if(closeBtn)closeBtn.disabled=true;
+  try{
+    const d=await api('fresh/reset',{confirm,keep_settings:!!$('fresh-keep-settings').checked,keep_keys:!!$('fresh-keep-keys').checked});
+    state.freshResult={archive_path:d.archive_path||'',database_path:d.database_path||'',kept_settings:!!d.kept_settings,kept_keys:!!d.kept_keys};
+    freshResetPending=false;
+    $('modal').removeAttribute('aria-busy');
+    if(closeBtn)closeBtn.disabled=false;
+    closeModal(true);
+    toast('Fresh Start reset complete. Manager data archived.');
+    await refresh();
+  }catch(e){
+    const msg=e.message||'Reset failed.';
+    err.classList.remove('hidden');err.textContent=msg;
+    toast(msg,'err');
+    freshResetPending=false;
+    $('modal').removeAttribute('aria-busy');
+    submit.removeAttribute('aria-busy');submit.textContent='Archive data and reset';
+    if(cancel)cancel.disabled=false;
+    if(closeBtn)closeBtn.disabled=false;
+    freshSubmitState();
+    const confirmEl=$('fresh-confirm');
+    if(!$('modal').classList.contains('hidden')&&confirmEl)confirmEl.focus();
+  }
 }
 async function browse(id,kind='file'){const d=await api('browse',{kind});if(d.path)$(id).value=d.path;}
 function renderMods(){rows('mods-body','mods-empty',search(state.mods,'mods-search',['name','provider','product','category','version','status']),m=>`<tr><td><div class="cell-main">${esc(m.name)}</div>${esc(m.version)}</td><td>${esc([m.provider,m.product].filter(Boolean).join(' / '))}</td><td>${esc(m.category)}</td><td>${status(m.status)}</td><td class="num">${fmt(m.present_files)} / ${fmt(m.tracked_files)}</td><td class="num">${fmt(m.dependents_count)}</td><td class="num">${fmt(m.missing_refs)}</td><td><div class="btn-row">${btn('Details','detail',m.id)}${m.status==='removed'?'':btn('Verify','verify',m.id)+btn('Update','update',m.id)+btn('Uninstall','remove',m.id,true)}</div></td></tr>`);}
@@ -196,7 +317,20 @@ async function importScans(){const d=await api('scanner/import',{path:val('set-s
 async function reviewLibrary(mode='structure'){const {result:r}=await api('library/scan',{adopt:false,match_mode:mode});if(r.error)throw Error([...(r.warnings||[]),r.error].join(' '));modal('Review existing library matches',`<p>Match by the folder structure under Assets/Content. Byte-identical files are strong matches; path-only matches share the installed path but differ in content. This does not prove exclusive ownership of existing game files.</p>${(r.warnings||[]).map(w=>banner(w)).join('')}${table(['Folder','Status','Identical bytes','Path only'],r.items.map(x=>[esc(x.folder),status(x.status),fmt(x.content_files??x.found_files),fmt(x.path_only_files??0)]))}${r.items.some(x=>x.status==='found')?`<label class="check"><input type="checkbox" id="lib-structure" ${mode==='structure'?'checked':''}> Include path-only matches (same folder structure, different bytes)</label><label class="check"><input type="checkbox" id="lib-owned"> Take ownership of these already-installed files (Uninstall removes them; manager trash setting applies)</label>${btn('Register matching mods','adopt','')}`:''}`);const cb=$('lib-structure');if(cb)cb.addEventListener('change',()=>void run(null,()=>reviewLibrary(cb.checked?'structure':'content'))());}
 $('nav').addEventListener('click',e=>{const b=e.target.closest('[data-tab]');if(b)void run(b,()=>tab(b.dataset.tab))();});
 document.querySelectorAll('[data-quick]').forEach(b=>b.addEventListener('click',run(b,async()=>{const n=b.dataset.quick;if(n==='library'){await tab('settings');await reviewLibrary();}else await tab(n);})));
-click('refresh-all',async()=>{await refresh();if(state.tab!=='dashboard')await tab(state.tab);});click('modal-close',shut);$('modal').addEventListener('click',e=>{if(e.target===$('modal'))shut();});document.addEventListener('keydown',e=>{if(e.key==='Escape')shut();});
+click('refresh-all',async()=>{await refresh();if(state.tab!=='dashboard')await tab(state.tab);});click('modal-close',shut);$('modal').addEventListener('click',e=>{if(e.target===$('modal'))shut();});
+click('fresh-reset-btn',openFreshReset);click('fresh-refresh',async()=>{await refresh();});action('fresh-checklist',(a,id,b)=>{if(a==='goto')return gotoFreshTarget(id,b?.dataset.itemId);});action('fresh-result',(a)=>{if(a==='dismiss-result'){state.freshResult=null;renderFresh();}});
+function modalFocusable(){return [...$('modal').querySelectorAll('button:not([disabled]),input:not([disabled]),select:not([disabled]),textarea:not([disabled]),a[href],[tabindex]:not([tabindex="-1"])')].filter(el=>!el.closest('.hidden'));}
+document.addEventListener('keydown',e=>{
+  if($('modal').classList.contains('hidden'))return;
+  if(e.key==='Escape'){e.preventDefault();shut();return;}
+  if(e.key==='Tab'){
+    const f=modalFocusable();
+    if(!f.length){e.preventDefault();return;}
+    const first=f[0],last=f[f.length-1],cur=document.activeElement;
+    if(e.shiftKey&&(cur===first||!$('modal').contains(cur))){e.preventDefault();last.focus();}
+    else if(!e.shiftKey&&(cur===last||!$('modal').contains(cur))){e.preventDefault();first.focus();}
+  }
+});
 click('mods-refresh',loadMods);$('mods-search').addEventListener('input',renderMods);$('mods-show-removed').addEventListener('change',run(null,loadMods));action('mods-body',modAction);
 click('install-browse',()=>browse('install-source'));click('install-analyze',preview);action('install-plan',installAction);
 click('routes-refresh',loadRoutes);click('scan-start',startScan);click('scan-select-all',()=>scanCheck(true));click('scan-select-none',()=>scanCheck(false));$('routes-search').addEventListener('input',renderRoutes);action('routes-body',(_,id)=>openRoute(id));$('routes-body').addEventListener('keydown',e=>{if((e.key==='Enter'||e.key===' ')&&e.target.closest('tr[data-act]')){e.preventDefault();e.target.closest('tr[data-act]').click();}});

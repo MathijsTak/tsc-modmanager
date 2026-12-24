@@ -13,11 +13,11 @@ import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from . import config, keys as keys_mod, library, native_scanner, scanner, updates
+from . import config, fresh, keys as keys_mod, library, native_scanner, scanner, updates
 from .installer import analyze, commit, discard_plan, sha256_file, uninstall, verify_mod
 from .store import Store
 
-APP_VERSION = "0.3.0"
+APP_VERSION = "0.4.0"
 WEB_DIR = Path(__file__).resolve().parent.parent / "web"
 SETTINGS_KEYS = {
     "railworks_root", "library_roots", "max_retries", "retry_delay",
@@ -61,6 +61,7 @@ def _summary(store, overview: dict | None = None) -> dict:
         "root": root,
         "root_available": root_status["valid"],
         "root_status": root_status,
+        "launched_with_fresh": os.environ.get("TSCMM_FRESH_LAUNCH") == "1",
     }
 
 
@@ -212,9 +213,13 @@ def _start_scan_job(server, root: str, route_ids, include_scenarios: bool) -> st
         store = None
         try:
             store = Store(server.db_path)
-            result = native_scanner.scan_routes(
-                store, root, route_ids, include_scenarios=include_scenarios, progress=progress,
-            )
+            try:
+                result = native_scanner.scan_routes(
+                    store, root, route_ids, include_scenarios=include_scenarios, progress=progress,
+                )
+            finally:
+                store.close()
+                store = None
             set_job(state="done", result=result, progress={
                 "current": result["routes"] + result["scenarios"],
                 "total": result["routes"] + result["scenarios"],
@@ -222,10 +227,12 @@ def _start_scan_job(server, root: str, route_ids, include_scenarios: bool) -> st
             })
         except Exception as exc:  # report to the UI instead of killing the server thread
             traceback.print_exc()
-            set_job(state="error", error=str(exc))
-        finally:
             if store is not None:
-                store.close()
+                try:
+                    store.close()
+                except Exception:
+                    pass
+            set_job(state="error", error=str(exc))
 
     threading.Thread(target=worker, name=f"tsc-scan-{job_id}", daemon=True).start()
     return job_id
@@ -343,6 +350,8 @@ class Handler(BaseHTTPRequestHandler):
                     "ok": True,
                     "summary": _summary(store, overview),
                     "config": _settings_public(store),
+                    "fresh_start": fresh.is_fresh(store),
+                    "checklist": fresh.checklist(store),
                     "activity": store.recent_activity(25),
                     "mods": [
                         {k: m[k] for k in ("id", "name", "provider", "product", "version", "status",
@@ -553,6 +562,20 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/updates/check":
                 result = updates.check(store, str(body.get("manifest_path") or ""))
                 return {"ok": True, **result}
+            if path == "/api/fresh/reset":
+                confirm = body.get("confirm")
+                if not isinstance(confirm, str) or confirm != "FRESH":
+                    raise ApiError("Type FRESH exactly to confirm the reset.")
+                keep_settings = body.get("keep_settings")
+                keep_keys = body.get("keep_keys")
+                if type(keep_settings) is not bool or type(keep_keys) is not bool:
+                    raise ApiError("keep_settings and keep_keys must be true or false.")
+                with self.server.jobs_lock:
+                    if any(j.get("state") == "running" for j in self.server.jobs.values()):
+                        raise ApiError("A scan is running. Wait for it to finish before resetting.", 409)
+                return fresh.reset(
+                    store, keep_settings=keep_settings, keep_keys=keep_keys,
+                )
             if path == "/api/browse":
                 path_value = _browse_dialog(str(body.get("kind") or "file"))
                 return {"ok": True, "path": path_value}

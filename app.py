@@ -5,6 +5,8 @@
     python app.py --port 9000
     python app.py --no-browser    # just serve
     python app.py --data C:\\TSCMM # override data directory
+    python app.py --fresh         # new timestamped data directory (Fresh Start)
+    python app.py --fresh --data C:\\TSCMM # fresh directory under C:\\TSCMM
 """
 from __future__ import annotations
 
@@ -22,12 +24,33 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--host", choices=["127.0.0.1"], default="127.0.0.1")
     parser.add_argument("--no-browser", action="store_true")
     parser.add_argument("--data", default="", help="Data directory (database, staging, backups)")
+    parser.add_argument("--fresh", action="store_true", help="Start with a new timestamped data directory")
     args = parser.parse_args(argv)
 
-    if args.data:
+    if args.fresh:
+        from tscmod import config
+        from tscmod.store import Store
+
+        parent = os.path.abspath(args.data) if args.data else None
+        try:
+            fresh_dir = config.fresh_data_dir(parent=parent)
+        except OSError as exc:
+            print(f"Could not create the Fresh Start data directory: {exc}", file=sys.stderr)
+            return 1
+        os.environ["TSCMM_DATA"] = str(fresh_dir)
+        os.environ["TSCMM_FRESH_LAUNCH"] = "1"
+        bootstrap = Store(config.db_path())
+        try:
+            bootstrap.set_setting("fresh_start", "1")
+        finally:
+            bootstrap.close()
+    elif args.data:
         os.environ["TSCMM_DATA"] = os.path.abspath(args.data)
+    if not args.fresh:
+        os.environ.pop("TSCMM_FRESH_LAUNCH", None)
 
     # Import after TSCMM_DATA is set so paths resolve correctly.
+    from tscmod import config
     from tscmod.server import serve
 
     server = None
@@ -50,6 +73,7 @@ def main(argv: list[str] | None = None) -> int:
     print("  TSC Mod Manager")
     print("=" * 66)
     print(f"  GUI:      {url}")
+    print(f"  Data dir: {config.data_dir()}")
     print(f"  Database: {server.db_path}")
     print("  Press Ctrl+C to stop.")
     print("=" * 66)

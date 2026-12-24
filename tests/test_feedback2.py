@@ -106,7 +106,7 @@ class FeedbackTests(unittest.TestCase):
         self.assertIn("click('settings-library',()=>reviewLibrary())", js)
         self.assertNotIn("click('settings-library',reviewLibrary)", js)
         self.assertIn("modalCancel=()=>finish('')", js)
-        self.assertIn("function closeModal()", js)
+        self.assertRegex(js, r"function closeModal\(")
 
     def test_zip_extraction_receives_password_and_reports_encrypted_without_one(self):
         source = self.tmp / "encrypted.zip"
