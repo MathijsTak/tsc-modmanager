@@ -156,8 +156,11 @@ def _extract_7z(source: Path, dest: Path, sevenzip: str, password: str | None = 
         command.append(f"-p{password}")
     command.append(str(source))
     try:
+        # Capture raw bytes: 7-Zip writes its console messages in the OEM code
+        # page of the Windows locale, which is not necessarily UTF-8. Decoding
+        # with text=True raises inside subprocess and hides the real error.
         proc = subprocess.run(
-            command, capture_output=True, text=True, timeout=3600,
+            command, capture_output=True, timeout=3600,
             stdin=subprocess.DEVNULL,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
@@ -168,7 +171,9 @@ def _extract_7z(source: Path, dest: Path, sevenzip: str, password: str | None = 
         return ExtractResult(kind="7z", error=f"7-Zip could not be started: {exc.strerror or exc.__class__.__name__}")
     result = ExtractResult(kind="7z", entries=_walk_entries(dest))
     if proc.returncode >= 2 or (proc.returncode != 0 and not result.entries):
-        detail = (proc.stderr or proc.stdout or "").strip().splitlines()
+        stdout_text = decode_console(proc.stdout or b"")
+        stderr_text = decode_console(proc.stderr or b"")
+        detail = (stderr_text or stdout_text).strip().splitlines()
         text = detail[-1] if detail else f"exit {proc.returncode}"
         low = " ".join(detail).casefold()
         if "wrong password" in low or "encrypted archive" in low or "password" in low:
@@ -243,6 +248,44 @@ _LICENSE_RE = re.compile(
     r"|(key|code|password)\s*[:=]\s*\S+|lifetime\s+key|activation\s+code|enter\s+your\s+key)",
     re.IGNORECASE,
 )
+
+
+_CONSOLE_DECODE_CHAIN = (
+    ("utf-8-sig", "strict"),
+    ("utf-8", "strict"),
+    ("gbk", "strict"),
+    ("cp866", "strict"),
+    ("cp1251", "replace"),
+    ("cp437", "replace"),
+    ("latin-1", "replace"),
+)
+
+
+def decode_console(data: bytes) -> str:
+    """Decode 7-Zip-style console output bytes without ever raising.
+
+    Windows console tools write their messages in the OEM code page of the
+    machine locale, so the bytes are not guaranteed to be UTF-8. The fixed
+    chain is ``utf-8-sig`` -> ``utf-8`` (strict) -> ``gbk`` (strict) ->
+    ``cp866`` -> ``cp1251`` -> ``cp437`` -> ``latin-1``; the single-byte
+    fallbacks use ``errors="replace"`` so the helper always returns text.
+
+    Contract: the result preserves the ASCII subset (exit codes, file names,
+    ``7-Zip``/``ERROR`` tokens), which is what error display needs. Exact
+    glyph fidelity for a non-Latin console language is not claimed; use this
+    helper for error display only, never for parsing values.
+    """
+    if isinstance(data, str):  # already-decoded text (e.g. a stubbed process result)
+        return data
+    raw = bytes(data or b"")
+    if not raw:
+        return ""
+    for encoding, errors in _CONSOLE_DECODE_CHAIN:
+        try:
+            return raw.decode(encoding, errors=errors)
+        except (UnicodeDecodeError, LookupError):
+            continue
+    return raw.decode("latin-1", errors="replace")
 
 
 def decode_text(data: bytes) -> str:

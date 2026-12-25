@@ -13,11 +13,11 @@ import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from . import config, fresh, keys as keys_mod, library, native_scanner, scanner, updates
+from . import config, fresh, keys as keys_mod, library, native_scanner, registry, scanner, updates
 from .installer import analyze, commit, discard_plan, sha256_file, uninstall, verify_mod
 from .store import Store
 
-APP_VERSION = "0.4.0"
+APP_VERSION = "0.5.0"
 WEB_DIR = Path(__file__).resolve().parent.parent / "web"
 SETTINGS_KEYS = {
     "railworks_root", "library_roots", "max_retries", "retry_delay",
@@ -304,14 +304,24 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
-    def _with_store(self, callback):
+    def _local_allowed(self) -> bool:
         expected = f"127.0.0.1:{self.server.server_port}"
-        if (self.headers.get("Host") != expected or self.headers.get("X-TSC-Local") != "1"
+        return not (
+            self.headers.get("Host") != expected or self.headers.get("X-TSC-Local") != "1"
             or self.headers.get("Origin") not in (None, f"http://{expected}")
-            or self.headers.get("Sec-Fetch-Site") == "cross-site"):
+            or self.headers.get("Sec-Fetch-Site") == "cross-site"
+        )
+
+    def _with_store(self, callback, *, serialize: bool = True):
+        if not self._local_allowed():
             self._send_json({"ok": False, "error": "Use the local app to access the API."}, 403)
             return
-        with self.server.operation_lock:
+        if serialize:
+            with self.server.operation_lock:
+                self._run_with_store(callback)
+        else:
+            # Elevation waits on a UAC prompt; holding the global operation lock
+            # would freeze every other view, so this endpoint serialises itself.
             self._run_with_store(callback)
 
     def _run_with_store(self, callback):
@@ -330,6 +340,72 @@ class Handler(BaseHTTPRequestHandler):
             self._send_json({"ok": False, "error": f"Internal error: {exc}"}, 500)
         finally:
             store.close()
+
+    def _handle_registry_register(self) -> None:
+        """Register the RailWorks path without holding a DB handle over the UAC wait.
+
+        The store is closed before ``registry.register`` may block on the UAC
+        prompt; a fresh store is opened only to record the activity afterwards.
+        """
+        if not self._local_allowed():
+            self._send_json({"ok": False, "error": "Use the local app to access the API."}, 403)
+            return
+        try:
+            body = self._read_json()
+            root = str(body.get("root") or "").strip()
+            if not root:
+                raise ApiError("No RailWorks folder was given.")
+            elevate = body.get("elevate", True)
+            if type(elevate) is not bool:
+                raise ApiError("elevate must be true or false.")
+        except ApiError as exc:
+            self._send_json({"ok": False, "error": str(exc)}, exc.status)
+            return
+        if not self.server.registry_lock.acquire(blocking=False):
+            self._send_json({
+                "ok": False,
+                "error": "A registry update is already waiting for Windows. Finish that prompt first.",
+            }, 409)
+            return
+        try:
+            self.server.registry_in_flight = True
+            try:
+                result = registry.register(root, elevate=elevate)
+            except registry.RegistryUnsupported as exc:
+                self._send_json({"ok": False, "error": str(exc)}, 501)
+                return
+            except ValueError as exc:
+                self._send_json({"ok": False, "error": str(exc)}, 400)
+                return
+            except Exception as exc:
+                traceback.print_exc()
+                self._send_json({"ok": False, "error": f"Internal error: {exc}"}, 500)
+                return
+            try:
+                store = Store(self.server.db_path)
+                try:
+                    if result.get("ok"):
+                        store.log("registry.register", root)
+                    else:
+                        store.log("registry.register", root, level="warning")
+                finally:
+                    store.close()
+            except Exception:
+                # The registry outcome is still reported even if logging fails.
+                traceback.print_exc()
+            payload = {
+                "ok": bool(result.get("ok")),
+                "install_path": str(result.get("install_path") or ""),
+                "exe_path": str(result.get("exe_path") or ""),
+                "views": result.get("views") or {},
+                "already_correct": bool(result.get("already_correct")),
+            }
+            if not payload["ok"]:
+                payload["error"] = str(result.get("error") or "The registry could not be updated.")
+            self._send_json(payload)
+        finally:
+            self.server.registry_in_flight = False
+            self.server.registry_lock.release()
 
     # -- GET --------------------------------------------------------------
     def do_GET(self):
@@ -416,6 +492,11 @@ class Handler(BaseHTTPRequestHandler):
                 return {"ok": True, "activity": store.recent_activity(200)}
             if path == "/api/export":
                 return {"ok": True, "export": _export(store, False)}
+            if path == "/api/registry/status":
+                root = (query.get("root") or [""])[0].strip()
+                if not root:
+                    root = store.get_setting("railworks_root", "")
+                return {"ok": True, **registry.status(root)}
             if path == "/api/health":
                 return {"ok": True, "version": APP_VERSION, "db": str(store.path)}
             raise ApiError("Unknown API endpoint", 404)
@@ -426,6 +507,9 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
+        if path == "/api/registry/register":
+            self._handle_registry_register()
+            return
 
         def handle(store: Store):
             body = self._read_json()
@@ -570,6 +654,10 @@ class Handler(BaseHTTPRequestHandler):
                 keep_keys = body.get("keep_keys")
                 if type(keep_settings) is not bool or type(keep_keys) is not bool:
                     raise ApiError("keep_settings and keep_keys must be true or false.")
+                if self.server.registry_in_flight:
+                    raise ApiError(
+                        "A registry update is waiting for Windows. Finish that prompt before resetting.", 409,
+                    )
                 with self.server.jobs_lock:
                     if any(j.get("state") == "running" for j in self.server.jobs.values()):
                         raise ApiError("A scan is running. Wait for it to finish before resetting.", 409)
@@ -607,6 +695,8 @@ class ModManagerServer(ThreadingHTTPServer):
         self.operation_lock = threading.RLock()
         self.jobs: dict[str, dict] = {}
         self.jobs_lock = threading.RLock()
+        self.registry_lock = threading.Lock()
+        self.registry_in_flight = False
 
 
 def serve(port: int = 8765, host: str = "127.0.0.1", db_path: str | None = None) -> ModManagerServer:

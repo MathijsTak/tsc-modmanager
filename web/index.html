@@ -288,6 +288,38 @@
           <div id="settings-info" class="info-list"></div>
         </div>
       </div>
+      <div class="grid-2">
+        <div class="card" aria-labelledby="settings-data-title">
+          <div class="card-head"><h2 id="settings-data-title">Manager data</h2></div>
+          <dl class="kv">
+            <dt>Data directory</dt><dd id="settings-data-dir" class="mono">Unknown</dd>
+            <dt>Database</dt><dd id="settings-db-path" class="mono">Unknown</dd>
+          </dl>
+          <p class="muted small">Removing manager data archives the current database, staging area, backups and trash into a new <code>archive-&lt;timestamp&gt;</code> folder inside the data directory. Archived data is never deleted by this action; archives stay until you remove them yourself. The RailWorks game folder is untouched.</p>
+          <div class="btn-row"><button id="settings-remove-data" class="btn btn-danger">Remove manager data…</button></div>
+        </div>
+        <div class="card" id="settings-registry-card" aria-labelledby="settings-registry-title">
+          <div class="card-head"><h2 id="settings-registry-title">RailWorks registry</h2><span id="registry-pill" class="pill pill-muted">Checking…</span></div>
+          <p class="muted small">Reproduces the vendor registry tool's behaviour: writes <code>Install_Path</code> and <code>EXE_Path</code> under <code>HKLM\SOFTWARE\Railsimulator.com\RailWorks</code>. Registering asks Windows for administrator approval (a UAC prompt) and never changes the RailWorks game folder.</p>
+          <dl class="kv">
+            <dt>Install_Path</dt><dd id="registry-install-path" class="mono">—</dd>
+            <dt>EXE_Path</dt><dd id="registry-exe-path" class="mono">—</dd>
+            <dt>Matches saved root</dt><dd id="registry-matches">—</dd>
+            <dt>Registry views</dt><dd id="registry-views">—</dd>
+            <dt>Source view</dt><dd id="registry-source-view">—</dd>
+            <dt>Platform</dt><dd id="registry-platform">—</dd>
+            <dt>Elevation</dt><dd id="registry-elevation">—</dd>
+            <dt>RailWorks.exe at registry Install_Path</dt><dd id="registry-exe-exists">—</dd>
+          </dl>
+          <div id="registry-status-error"></div>
+          <div class="btn-row">
+            <button id="registry-register" class="btn btn-primary" disabled aria-describedby="registry-register-hint">Register RailWorks path (admin)</button>
+            <button id="registry-refresh" class="btn">Refresh registry status</button>
+          </div>
+          <p id="registry-register-hint" class="muted small">Uses the saved RailWorks folder. Windows shows a UAC prompt; approving it writes the two registry values. Nothing is written until you approve, and cancelling changes nothing.</p>
+          <div id="registry-result" class="hidden" role="status"></div>
+        </div>
+      </div>
     </section>
 
     <section id="tab-activity" class="tab">

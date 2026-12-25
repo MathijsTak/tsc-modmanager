@@ -737,15 +737,15 @@ class ChecklistTests(unittest.TestCase):
                     store.close()
                 self.assertIs(self.state()["fresh_start"], expected)
 
-    def test_version_is_0_4_0_and_health_reports_it(self):
-        self.assertEqual(APP_VERSION, "0.4.0")
+    def test_version_is_0_5_0_and_health_reports_it(self):
+        self.assertEqual(APP_VERSION, "0.5.0")
         with closing(http.client.HTTPConnection("127.0.0.1", self.api.server_port, timeout=10)) as client:
             client.request("GET", "/api/health", None, {"X-TSC-Local": "1"})
             with client.getresponse() as response:
                 payload = json.loads(response.read())
-        self.assertEqual(payload["version"], "0.4.0")
+        self.assertEqual(payload["version"], "0.5.0")
         import tscmod
-        self.assertEqual(tscmod.__version__, "0.4.0")
+        self.assertEqual(tscmod.__version__, "0.5.0")
 
 
 if __name__ == "__main__":

@@ -11,12 +11,19 @@ const empty = text => `<div class="empty">${esc(text)}</div>`;
 const table = (cols, rows) => `<div class="files-scroll"><table class="data"><thead><tr>${cols.map(c=>`<th>${esc(c)}</th>`).join('')}</tr></thead><tbody>${rows.map(row=>`<tr>${row.map(c=>`<td>${c}</td>`).join('')}</tr>`).join('')}</tbody></table></div>`;
 const status = s => pill(s, ({installed:'ok',manual:'purple',partial:'warn',missing:'bad',damaged:'bad',ok:'ok',removed:'muted',matched:'accent'})[s] || 'muted');
 const titles = {dashboard:['Dashboard','Installation and dependency status'], fresh:['Fresh Start','Clean setup checklist and manager data reset'], mods:['Installed mods','Verify files, review route usage, and manage installations'], install:['Install package','Review the file plan before changing RailWorks'], scanner:['Scanner','Scan RailWorks routes and scenarios from the GUI'],routes:['Routes & dependents','Imported scans are not a guarantee that a route will run'], missing:['Missing assets','Find unresolved blueprint references in saved scans'], keys:['License keys','For use in the vendor’s installer'], settings:['Settings','Choose the local game and library folders'], activity:['Activity','Recent manager operations']};
-const state = {tab:'dashboard', plan:null, mods:[], routes:[], missing:[], keys:[], update:null, cfg:null, scanRoutes:[], missingGroups:[], missingScenarioFilter:'', selectedRoute:'', freshStart:false, launchedWithFresh:false, checklist:[], freshResult:null};
+const state = {tab:'dashboard', plan:null, mods:[], routes:[], missing:[], keys:[], update:null, cfg:null, scanRoutes:[], missingGroups:[], missingScenarioFilter:'', selectedRoute:'', freshStart:false, launchedWithFresh:false, checklist:[], freshResult:null, registryStatus:null, registryError:'', registryResult:null, registryPending:false};
 function toast(text, kind='ok') {const node=document.createElement('div'); node.className=`toast ${kind}`; node.setAttribute('role','status'); node.textContent=text; $('toasts').append(node); setTimeout(()=>node.remove(),6500);}
 async function api(path, body, method=body===undefined?'GET':'POST') {
   const opts={method,headers:{'X-TSC-Local':'1'}};
   if(body!==undefined) {opts.headers['Content-Type']='application/json';opts.body=JSON.stringify(body);}
   const r=await fetch(`/api/${path}`,opts); const d=await r.json(); if(!r.ok||d.ok===false) throw new Error(d.error||`HTTP ${r.status}`); return d;
+}
+async function apiStatus(path, body) {
+  const opts={method:body===undefined?'GET':'POST',headers:{'X-TSC-Local':'1'}};
+  if(body!==undefined){opts.headers['Content-Type']='application/json';opts.body=JSON.stringify(body);}
+  const r=await fetch(`/api/${path}`,opts);
+  let data=null;try{data=await r.json();}catch{}
+  return {status:r.status,data:data||{}};
 }
 function run(button, fn) {return async (...args)=>{if(button?.disabled)return; if(button)button.disabled=true; try {await fn(...args);}catch(e){toast(e.message,'err');}finally{if(button)button.disabled=false;}};}
 function click(id, fn){const b=$(id);b.addEventListener('click',run(b,fn));}
@@ -54,12 +61,15 @@ async function refresh(){
   $('dash-activity').innerHTML=d.activity.length?`<table class="data"><tbody>${activity(d.activity.slice(0,6))}</tbody></table>`:empty('No activity yet.');
   $('broken-routes-count').textContent=`${s.routes_broken} with missing assets`;
   $('broken-routes').innerHTML=s.scanner_scans?(s.routes_broken?'<p>Open Routes to review missing dependencies.</p>':empty('No missing assets in the saved scans.')):empty('Use the Scanner tab to scan RailWorks routes, or import scanner results in Settings.');
+  const resolved=d.config?.resolved||{};
+  if($('settings-data-dir'))$('settings-data-dir').textContent=resolved.data_dir||'Unknown';
+  if($('settings-db-path'))$('settings-db-path').textContent=resolved.db_path||'Unknown';
   renderFresh();
 }
 async function tab(name){
   state.tab=name; document.querySelectorAll('.tab').forEach(e=>e.classList.toggle('active',e.id===`tab-${name}`));document.querySelectorAll('[data-tab]').forEach(e=>e.classList.toggle('active',e.dataset.tab===name));
   [$('page-title').textContent,$('page-sub').textContent]=titles[name];
-  if(name==='fresh')await refresh(); if(name==='mods')await loadMods(); if(name==='scanner')await loadScanner(); if(name==='routes')await loadRoutes();if(name==='missing')await loadMissing();if(name==='keys')await loadKeys();if(name==='settings'){if(!state.cfg)await refresh();settings();}if(name==='activity')$('activity-body').innerHTML=activity((await api('activity')).activity);if(name==='dashboard')await refresh();
+  if(name==='fresh')await refresh(); if(name==='mods')await loadMods(); if(name==='scanner')await loadScanner(); if(name==='routes')await loadRoutes();if(name==='missing')await loadMissing();if(name==='keys')await loadKeys();if(name==='settings'){if(!state.cfg)await refresh();settings();await loadRegistry();}if(name==='activity')$('activity-body').innerHTML=activity((await api('activity')).activity);if(name==='dashboard')await refresh();
 }
 const FRESH_TABS=['dashboard','fresh','mods','install','scanner','routes','missing','keys','settings','activity'];
 const FRESH_DEFAULT_TARGET={railworks_root_valid:'settings',baseline_scan_done:'scanner',library_root_configured:'settings',no_legacy_adopted_mods:'mods',first_package_installed:'install'};
@@ -104,7 +114,8 @@ function freshSubmitState(){
   const submit=$('fresh-submit');if(!submit)return;
   submit.disabled=freshResetPending||$('fresh-confirm').value!=='FRESH';
 }
-function openFreshReset(){
+function openFreshReset(returnFocus){
+  if(!returnFocus||typeof returnFocus.focus!=='function')returnFocus=$('fresh-reset-btn');
   freshResetPending=false;
   state.freshResult=null;renderFresh();
   $('modal').removeAttribute('aria-busy');$('modal-close').disabled=false;
@@ -121,7 +132,7 @@ function openFreshReset(){
     <div class="btn-row" style="margin-top:14px">
       <button class="btn btn-danger" id="fresh-submit" disabled>Archive data and reset</button>
       <button class="btn" id="fresh-cancel">Cancel</button>
-    </div>`,$('fresh-reset-btn'));
+    </div>`,returnFocus||$('fresh-reset-btn'));
   $('fresh-confirm').focus();
   $('fresh-confirm').addEventListener('input',freshSubmitState);
   $('fresh-confirm').addEventListener('keydown',e=>{if(e.key==='Enter'){e.preventDefault();if(!$('fresh-submit').disabled)$('fresh-submit').click();}});
@@ -148,8 +159,9 @@ async function submitFreshReset(){
     $('modal').removeAttribute('aria-busy');
     if(closeBtn)closeBtn.disabled=false;
     closeModal(true);
-    toast('Fresh Start reset complete. Manager data archived.');
+    toast(`Fresh Start reset complete. Manager data archived to ${d.archive_path||'the archive folder'}.`);
     await refresh();
+    if(state.tab==='settings'){settings();await loadRegistry();}
   }catch(e){
     const msg=e.message||'Reset failed.';
     err.classList.remove('hidden');err.textContent=msg;
@@ -312,13 +324,181 @@ async function loadMissing(){state.missing=(await api('missing')).missing;$('mis
 async function loadKeys(){state.keys=(await api('keys')).keys;rows('keys-body','keys-empty',state.keys,k=>`<tr><td>${esc(k.label)}</td><td>${esc(k.section)}</td><td>••••••••</td><td>${esc(k.created_at)}</td><td>${btn('Copy','copy',k.id)}${btn('Remove','delete',k.id,true)}</td></tr>`);}
 async function copyKey(id){if(!id)throw Error('No key linked.');const d=await api(`keys/${id}`);if(navigator.clipboard)await navigator.clipboard.writeText(d.value);else{const e=document.createElement('textarea');e.value=d.value;document.body.append(e);e.select();const copied=document.execCommand('copy');e.remove();if(!copied)throw Error('Clipboard unavailable.');}toast('Key copied. Paste it into the vendor installer.');}
 function settings(){const s=state.cfg.settings,r=state.cfg.resolved;const rs=state.cfg.root_status||{};const st=$('set-root-status');if(st){st.className='small root-status '+(rs.valid?'ok':'bad');st.textContent=(rs.message||'')+(rs.path?' — '+rs.path:'');}let libs=[];try{libs=JSON.parse(s.library_roots);}catch{};for(const [id,v] of Object.entries({'set-root':s.railworks_root,'set-libs':libs.join('\n'),'set-7z':s.sevenzip_path,'set-scanner':r.scanner_state_path,'set-keys':s.keys_file,'set-retries':s.max_retries,'set-delay':s.retry_delay,'set-timeout':s.exe_timeout}))$(id).value=v||'';$('set-overwrite').checked=s.overwrite_on_install==='1';$('set-trash').checked=s.trash_on_uninstall==='1';$('settings-info').textContent=`Data: ${r.data_dir} · 7-Zip: ${r.sevenzip||'not detected'}`;}
-async function save(){const d=await api('settings',{railworks_root:val('set-root'),library_roots:val('set-libs'),sevenzip_path:val('set-7z'),scanner_state_path:val('set-scanner'),keys_file:val('set-keys'),max_retries:val('set-retries'),retry_delay:val('set-delay'),exe_timeout:val('set-timeout'),overwrite_on_install:$('set-overwrite').checked?'1':'0',trash_on_uninstall:$('set-trash').checked?'1':'0'});state.cfg=d.config;settings();toast(d.warnings.length?d.warnings.join(' · '):'Settings saved.',d.warnings.length?'err':'ok');await refresh();}
+async function save(){const d=await api('settings',{railworks_root:val('set-root'),library_roots:val('set-libs'),sevenzip_path:val('set-7z'),scanner_state_path:val('set-scanner'),keys_file:val('set-keys'),max_retries:val('set-retries'),retry_delay:val('set-delay'),exe_timeout:val('set-timeout'),overwrite_on_install:$('set-overwrite').checked?'1':'0',trash_on_uninstall:$('set-trash').checked?'1':'0'});state.cfg=d.config;settings();toast(d.warnings.length?d.warnings.join(' · '):'Settings saved.',d.warnings.length?'err':'ok');await refresh();if(state.tab==='settings')await loadRegistry();}
+function registryViewName(key){
+  const name=String(key??'');
+  if(name==='32'||/32/i.test(name))return '32-bit';
+  if(name==='64'||/64/i.test(name))return '64-bit';
+  return name||'view';
+}
+function registryViewsHtml(st){
+  const views=st?.views;
+  if(!views)return '<span class="muted">No registry data</span>';
+  const entries=Array.isArray(views)?views.map((v,i)=>[v?.view??v?.name??String(i),v]):Object.entries(views);
+  if(!entries.length)return '<span class="muted">No registry data</span>';
+  return entries.map(([key,v])=>{
+    const ok=v?.ok===true;
+    const detail=ok?'':(v?.error?` — ${esc(v.error)}`:'');
+    let label='readable',tone='ok';
+    if(!ok){
+      const low=String(v?.error||'').toLowerCase();
+      if(/not present|not found|cannot find|does not exist|no such/.test(low)){label='not present';tone='muted';}
+      else if(/denied|permission|access/.test(low)){label='access denied';tone='warn';}
+      else {label='unreadable';tone='warn';}
+    }
+    return pill(`${registryViewName(key)}: ${label}`,tone)+detail;
+  }).join(' ');
+}
+function registrySourceView(st){
+  if(st?.source_view)return registryViewName(st.source_view);
+  const views=st?.views,install=String(st?.install_path||'').toLowerCase();
+  if(!views||!install)return '';
+  const entries=Array.isArray(views)?views.map((v,i)=>[v?.view??v?.name??String(i),v]):Object.entries(views);
+  for(const [key,v] of entries){
+    if(v?.ok&&v.install_path&&String(v.install_path).toLowerCase()===install)return registryViewName(key);
+  }
+  return '';
+}
+function renderRegistryResult(){
+  const el=$('registry-result');if(!el)return;
+  const r=state.registryResult;
+  if(!r){el.className='hidden';el.innerHTML='';return;}
+  if(r.kind==='ok'){
+    el.className='';el.setAttribute('role','status');
+    el.innerHTML=`<div class="banner banner-ok"><b>Registry updated.</b> Install_Path: <span class="mono">${esc(r.install_path||'')}</span> · EXE_Path: <span class="mono">${esc(r.exe_path||'')}</span>${r.already_correct?' Values were already correct.':''}</div>`;
+  } else {
+    el.className='';el.setAttribute('role','alert');
+    el.innerHTML=banner(r.message||'Registry registration failed.','bad');
+  }
+}
+function registryReadState(st){
+  if(!st)return 'unknown';
+  if(st.supported===true){
+    if(st.readable===false||st.status_error)return 'unreadable';
+    return 'ok';
+  }
+  // Older backends report a Windows read failure as supported:false with an error.
+  const platform=String(st.platform||'').toLowerCase(),err=String(st.error||'');
+  if(/^win/.test(platform)&&!/only (available|supported) on Windows/i.test(err))return 'unreadable';
+  return 'unsupported';
+}
+function registryElevationText(st,mode,savedRoot,validRoot){
+  if(!st)return '—';
+  if(mode==='unsupported')return 'Not available on this platform';
+  if(mode==='unreadable')return 'Unknown — registry status could not be read';
+  if(!savedRoot||!validRoot)return 'Save a RailWorks folder first';
+  if(st.already_correct||!st.needs_elevation)return 'Values already correct — no UAC prompt needed';
+  return 'Registering will ask for a UAC prompt';
+}
+function renderRegistry(){
+  const st=state.registryStatus,mode=state.registryError?'unavailable':registryReadState(st);
+  const savedRoot=state.cfg?.settings?.railworks_root||'',validRoot=state.cfg?.root_status?.valid===true;
+  const pillEl=$('registry-pill');
+  let tone='muted',text='Not checked';
+  if(mode==='unavailable'){tone='bad';text='Unavailable';}
+  else if(mode==='unsupported'){tone='warn';text='Not supported here';}
+  else if(mode==='unreadable'){tone='warn';text='Status could not be read';}
+  else if(st){
+    if(!savedRoot){tone='muted';text='No saved RailWorks folder';}
+    else if(!validRoot){tone='warn';text='Saved folder not valid';}
+    else if(!st.install_path){tone='muted';text='Not set in registry';}
+    else if(st.already_correct){tone='ok';text='Already correct';}
+    else if(st.matches_saved_root){tone='ok';text='Matches saved root';}
+    else {tone='warn';text='Differs from saved root';}
+  }
+  if(pillEl){pillEl.className=`pill pill-${tone}`;pillEl.textContent=text;}
+  const set=(id,value)=>{const el=$(id);if(el)el.textContent=value;};
+  const readable=mode==='ok';
+  set('registry-install-path',readable?(st.install_path||'Not set'):'—');
+  set('registry-exe-path',readable?(st.exe_path||'Not set'):'—');
+  set('registry-source-view',readable?(registrySourceView(st)||'—'):'—');
+  set('registry-platform',st?(st.platform||'unknown'):'—');
+  set('registry-elevation',registryElevationText(st,mode,savedRoot,validRoot));
+  set('registry-exe-exists',readable?(st.exe_exists===undefined?'—':(st.exe_exists?'Yes':'No')):'—');
+  if($('registry-matches')){
+    let matchHtml='—';
+    if(st){
+      if(mode==='unsupported')matchHtml=pill('Not available','muted');
+      else if(mode==='unreadable')matchHtml=pill('Unknown','muted');
+      else if(!savedRoot)matchHtml=pill('No saved RailWorks folder','muted');
+      else if(!validRoot)matchHtml=pill('Saved folder not valid','warn');
+      else if(!st.install_path)matchHtml=pill('Not set','muted');
+      else matchHtml=pill(st.already_correct||st.matches_saved_root?'Yes':'No',st.already_correct||st.matches_saved_root?'ok':'warn');
+    }
+    $('registry-matches').innerHTML=matchHtml;
+  }
+  if($('registry-views'))$('registry-views').innerHTML=readable?registryViewsHtml(st):'—';
+  const notes=[];
+  if(mode==='unavailable')notes.push(banner(state.registryError,'bad'));
+  else if(mode==='unsupported')notes.push(banner(st?.error||'Registry registration is only available on Windows.','warn'));
+  else if(mode==='unreadable'){
+    const detail=st?.status_error||st?.error||'';
+    notes.push(banner(`Registry status could not be read — you can still register if the saved RailWorks folder is valid.${detail?` (${detail})`:''}`,'warn'));
+  }
+  if(mode!=='unsupported'&&(!savedRoot||!validRoot))notes.push(banner('Save a valid RailWorks folder in Settings before registering a registry path.','warn'));
+  if($('registry-status-error'))$('registry-status-error').innerHTML=notes.join('');
+  const register=$('registry-register');
+  if(register){
+    register.disabled=!(mode!=='unsupported'&&savedRoot&&validRoot&&!state.registryPending);
+    register.textContent=state.registryPending?'Waiting for Windows approval…':'Register RailWorks path (admin)';
+    if(state.registryPending)register.setAttribute('aria-busy','true');else register.removeAttribute('aria-busy');
+    if(mode==='unsupported')register.title=st?.error||'Registry registration is not supported on this platform.';
+    else if(!savedRoot||!validRoot)register.title='Save a valid RailWorks folder in Settings first.';
+    else register.removeAttribute('title');
+  }
+  const refreshBtn=$('registry-refresh');
+  if(refreshBtn)refreshBtn.disabled=state.registryPending;
+}
+async function loadRegistry(){
+  if(!$('settings-registry-card'))return;
+  state.registryError='';
+  if(!state.registryStatus){const pillEl=$('registry-pill');if(pillEl){pillEl.className='pill pill-muted';pillEl.textContent='Checking…';}}
+  try{
+    const {status,data}=await apiStatus('registry/status');
+    if(status!==200)throw Error(data?.error||`HTTP ${status}`);
+    const st=data?.status&&typeof data.status==='object'?data.status:data;
+    if(!st||typeof st!=='object')throw Error('The server did not return registry status.');
+    state.registryStatus=st;
+  }catch(e){
+    state.registryStatus=null;
+    state.registryError=e.message||'Registry status could not be read.';
+  }
+  renderRegistry();renderRegistryResult();
+}
+async function registerRegistry(){
+  if(state.registryPending)return;
+  const root=state.cfg?.settings?.railworks_root||'',validRoot=state.cfg?.root_status?.valid===true;
+  if(!root||!validRoot)throw Error('Save a valid RailWorks folder in Settings first.');
+  state.registryPending=true;state.registryResult=null;
+  renderRegistry();renderRegistryResult();
+  try{
+    const {status,data}=await apiStatus('registry/register',{root,elevate:true});
+    if(status>=200&&status<300&&data&&data.ok!==false){
+      const r=data.result&&typeof data.result==='object'?data.result:data;
+      state.registryResult={kind:'ok',install_path:r.install_path||'',exe_path:r.exe_path||'',already_correct:!!r.already_correct};
+      toast('RailWorks registry updated for the saved path.');
+    } else {
+      const prefix=status===501?'Registry registration is not available on this platform. ':status===409?'A registration is already in progress. ':status===400?'The saved RailWorks folder cannot be registered. ':'';
+      const message=prefix+(data?.error||`HTTP ${status}`);
+      state.registryResult={kind:'err',code:status,message};
+      toast(message,'err');
+    }
+  }catch(e){
+    const message=e.message||'Registry registration failed.';
+    state.registryResult={kind:'err',code:0,message};
+    toast(message,'err');
+  }finally{
+    state.registryPending=false;
+    renderRegistry();renderRegistryResult();
+    try{await loadRegistry();}catch{}
+  }
+}
 async function importScans(){const d=await api('scanner/import',{path:val('set-scanner')});toast(`${d.scans} scans and ${d.assets} asset rows imported.`);await refresh();}
 async function reviewLibrary(mode='structure'){const {result:r}=await api('library/scan',{adopt:false,match_mode:mode});if(r.error)throw Error([...(r.warnings||[]),r.error].join(' '));modal('Review existing library matches',`<p>Match by the folder structure under Assets/Content. Byte-identical files are strong matches; path-only matches share the installed path but differ in content. This does not prove exclusive ownership of existing game files.</p>${(r.warnings||[]).map(w=>banner(w)).join('')}${table(['Folder','Status','Identical bytes','Path only'],r.items.map(x=>[esc(x.folder),status(x.status),fmt(x.content_files??x.found_files),fmt(x.path_only_files??0)]))}${r.items.some(x=>x.status==='found')?`<label class="check"><input type="checkbox" id="lib-structure" ${mode==='structure'?'checked':''}> Include path-only matches (same folder structure, different bytes)</label><label class="check"><input type="checkbox" id="lib-owned"> Take ownership of these already-installed files (Uninstall removes them; manager trash setting applies)</label>${btn('Register matching mods','adopt','')}`:''}`);const cb=$('lib-structure');if(cb)cb.addEventListener('change',()=>void run(null,()=>reviewLibrary(cb.checked?'structure':'content'))());}
 $('nav').addEventListener('click',e=>{const b=e.target.closest('[data-tab]');if(b)void run(b,()=>tab(b.dataset.tab))();});
 document.querySelectorAll('[data-quick]').forEach(b=>b.addEventListener('click',run(b,async()=>{const n=b.dataset.quick;if(n==='library'){await tab('settings');await reviewLibrary();}else await tab(n);})));
 click('refresh-all',async()=>{await refresh();if(state.tab!=='dashboard')await tab(state.tab);});click('modal-close',shut);$('modal').addEventListener('click',e=>{if(e.target===$('modal'))shut();});
-click('fresh-reset-btn',openFreshReset);click('fresh-refresh',async()=>{await refresh();});action('fresh-checklist',(a,id,b)=>{if(a==='goto')return gotoFreshTarget(id,b?.dataset.itemId);});action('fresh-result',(a)=>{if(a==='dismiss-result'){state.freshResult=null;renderFresh();}});
+click('fresh-reset-btn',()=>openFreshReset($('fresh-reset-btn')));click('fresh-refresh',async()=>{await refresh();});action('fresh-checklist',(a,id,b)=>{if(a==='goto')return gotoFreshTarget(id,b?.dataset.itemId);});action('fresh-result',(a)=>{if(a==='dismiss-result'){state.freshResult=null;renderFresh();}});
 function modalFocusable(){return [...$('modal').querySelectorAll('button:not([disabled]),input:not([disabled]),select:not([disabled]),textarea:not([disabled]),a[href],[tabindex]:not([tabindex="-1"])')].filter(el=>!el.closest('.hidden'));}
 document.addEventListener('keydown',e=>{
   if($('modal').classList.contains('hidden'))return;
@@ -338,6 +518,9 @@ click('missing-refresh',loadMissing);$('missing-search').addEventListener('input
 click('keys-import-browse',()=>browse('keys-import-path'));click('keys-import-btn',async()=>{const d=await api('keys/import',{path:val('keys-import-path')});toast(`${d.imported} entries read.`);await loadKeys();});click('key-add-btn',async()=>{await api('keys',{label:val('key-label'),value:val('key-value')});$('key-value').value='';await loadKeys();});action('keys-body',async(a,id)=>{if(a==='copy')return copyKey(id);if(confirm('Remove this key from the local manager database?')){await api(`keys/${id}`,undefined,'DELETE');await loadKeys();}});
 
 document.querySelectorAll('[data-browse]').forEach(b=>b.addEventListener('click',run(b,()=>browse(b.dataset.target,b.dataset.browse))));click('settings-save',save);click('settings-import-scanner',importScans);click('settings-library',()=>reviewLibrary());
+click('settings-remove-data',()=>openFreshReset($('settings-remove-data')));
+$('registry-register').addEventListener('click',()=>{void registerRegistry().catch(e=>toast(e.message,'err'));});
+$('registry-refresh').addEventListener('click',()=>{void loadRegistry();});
 action('modal-body',async(a,id)=>{
  if(a==='notes'){await api(`mods/${id}/notes`,{notes:val('mod-notes')});toast('Notes saved.');}
  if(a==='key'){await api(`mods/${id}/key`,{key_id:Number(val('mod-key'))||null});await detail(id);}

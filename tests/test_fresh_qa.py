@@ -1,4 +1,4 @@
-"""Sprint 4 independent QA tests for Fresh Start (v0.4.0).
+"""Sprint 4/5 independent QA tests for Fresh Start (v0.5.0).
 
 Everything here runs against disposable temp directories and synthetic fixtures:
 no real RailWorks files, no real vendor keys, no network beyond loopback.
@@ -9,7 +9,7 @@ Coverage:
     running scan job (409), archive layout/collision/absent items, keep_* matrix
   * rollback when archiving fails partway
   * new database fresh_start=1, checklist live transitions, sentinel game file
-  * /api/health version 0.4.0
+  * /api/health version 0.5.0
 """
 from __future__ import annotations
 
@@ -211,20 +211,24 @@ class LauncherQATests(unittest.TestCase):
 
 
 class LauncherScriptQATests(unittest.TestCase):
-    def test_bat_files_forward_arguments_and_fresh_flag(self):
-        fresh_bat = (REPO_ROOT / "TSC-ModManager-Fresh.bat").read_text(
+    """S5-02: one launcher, forwarding every argument, no Fresh-only bat."""
+
+    def test_single_launcher_and_fresh_bat_absent(self):
+        self.assertFalse((REPO_ROOT / "TSC-ModManager-Fresh.bat").exists())
+        bats = sorted(p.name for p in REPO_ROOT.glob("*.bat") if p.is_file())
+        self.assertEqual(bats, ["TSC-ModManager.bat"])
+
+    def test_launcher_forwards_arguments_with_interpreter_fallback_and_pause(self):
+        text = (REPO_ROOT / "TSC-ModManager.bat").read_text(
             encoding="utf-8", errors="replace"
         )
-        plain_bat = (REPO_ROOT / "TSC-ModManager.bat").read_text(
-            encoding="utf-8", errors="replace"
-        )
-        self.assertIn("python app.py --fresh %*", fresh_bat)
-        self.assertIn("py -3 app.py --fresh %*", fresh_bat)
-        self.assertIn("python app.py %*", plain_bat)
-        self.assertIn("py -3 app.py %*", plain_bat)
-        for text in (fresh_bat, plain_bat):
-            self.assertIn("where py", text)
-            self.assertIn("if errorlevel 1 pause", text)
+        self.assertIn('cd /d "%~dp0"', text)
+        self.assertIn("where py", text)
+        self.assertIn("python app.py %*", text)
+        self.assertIn("py -3 app.py %*", text)
+        self.assertIn("if errorlevel 1 pause", text)
+        self.assertGreaterEqual(text.count("%*"), 2)
+        self.assertNotIn("--fresh %*", text)
 
 
 class RealLauncherQATests(unittest.TestCase):
@@ -283,7 +287,7 @@ class RealLauncherQATests(unittest.TestCase):
 
         self.assertEqual(health_status, 200, f"stdout={stdout}\nstderr={stderr}")
         health = json.loads(health_text)
-        self.assertEqual(health["version"], "0.4.0")
+        self.assertEqual(health["version"], "0.5.0")
         self.assertEqual(state_status, 200, state_text)
         state = json.loads(state_text)
         self.assertIs(state["fresh_start"], True)
@@ -1060,7 +1064,7 @@ class ResetFreshStateQATests(ResetCase):
 
         _code, _text, health = self.request_raw("GET", "/api/health", status=200)
         self.assertIs(health["ok"], True)
-        self.assertEqual(health["version"], "0.4.0")
+        self.assertEqual(health["version"], "0.5.0")
         self.assertEqual(health["db"], str(self.db))
         self.assertEqual(self.tree_snapshot(self.game), self.game_before)
 
@@ -1319,15 +1323,15 @@ class ChecklistQATests(ChecklistCase):
                 self.set_setting("fresh_start", value)
                 self.assertIs(self.state()["fresh_start"], expected)
 
-    def test_health_version_is_0_4_0(self):
-        self.assertEqual(APP_VERSION, "0.4.0")
-        self.assertEqual(tscmod.__version__, "0.4.0")
+    def test_health_version_is_0_5_0(self):
+        self.assertEqual(APP_VERSION, "0.5.0")
+        self.assertEqual(tscmod.__version__, "0.5.0")
         _code, _text, health = self.request_raw("GET", "/api/health", status=200)
         self.assertIs(health["ok"], True)
-        self.assertEqual(health["version"], "0.4.0")
+        self.assertEqual(health["version"], "0.5.0")
         self.assertEqual(health["db"], str(self.db))
         state = self.state()
-        self.assertEqual(state["config"]["resolved"]["app_version"], "0.4.0")
+        self.assertEqual(state["config"]["resolved"]["app_version"], "0.5.0")
 
 
 if __name__ == "__main__":
