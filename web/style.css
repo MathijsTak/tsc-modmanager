@@ -112,7 +112,7 @@ main { flex: 1; min-width: 0; padding: 22px 28px 48px; }
 .quick span { color: var(--muted); font-size: 11.5px; }
 
 /* ---------- forms ---------- */
-input[type="text"], input[type="search"], input[type="number"], input[type="password"], textarea, select {
+input[type="text"], input[type="search"], input[type="number"], input[type="password"], input[type="url"], textarea, select {
   background: var(--bg); color: var(--text);
   border: 1px solid var(--border); border-radius: 8px;
   padding: 9px 11px; font: inherit; width: 100%; outline: none;
@@ -281,3 +281,16 @@ code { background: #1b2230; border: 1px solid var(--border); border-radius: 4px;
   vertical-align: -2px; margin-right: 6px;
 }
 @keyframes spin { to { transform: rotate(360deg); } }
+
+/* ---------- hub tab (S6-03) ---------- */
+.hub-conn-grid { display: grid; grid-template-columns: 1.4fr 1fr; gap: 0 12px; }
+.hub-form-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 0 12px; }
+@media (max-width: 900px) { .hub-conn-grid, .hub-form-grid { grid-template-columns: 1fr; } }
+#hub-mod-detail h3 { font-size: 13px; color: var(--muted); text-transform: uppercase; letter-spacing: .5px; margin: 18px 0 8px; }
+.chip-row { display: flex; flex-wrap: wrap; gap: 6px; margin: 6px 0; }
+#hub-upload-deps { min-height: 112px; }
+#hub-upload-deps option { padding: 3px 6px; }
+#hub-upload-progress, #hub-install-progress { margin-top: 10px; }
+#hub-upload-progress .spinner, #hub-install-progress .spinner { margin-right: 8px; }
+#hub-install-result table.data { margin-top: 4px; }
+.hub-parsed-line { display: inline-block; margin-right: 6px; }

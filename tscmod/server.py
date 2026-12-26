@@ -1,10 +1,13 @@
 """Local HTTP server + JSON API for the TSC Mod Manager GUI."""
 from __future__ import annotations
 
+import hashlib
 import json
 import mimetypes
 import os
 import posixpath
+import shutil
+import tempfile
 import time
 import threading
 import traceback
@@ -13,16 +16,23 @@ import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from . import config, fresh, keys as keys_mod, library, native_scanner, registry, scanner, updates
+from . import config, fresh, hub as hub_mod, keys as keys_mod, library, native_scanner, registry, scanner, updates
 from .installer import analyze, commit, discard_plan, sha256_file, uninstall, verify_mod
 from .store import Store
 
-APP_VERSION = "0.5.0"
+APP_VERSION = "0.6.0"
 WEB_DIR = Path(__file__).resolve().parent.parent / "web"
+HUB_MAX_UPLOAD_BYTES = 2048 * 1024 * 1024
+LOCALISATION_MAX_BYTES = 64 * 1024
+INSTALL_OVERRIDE_KEYS = {
+    "name", "version", "provider", "product", "category", "notes",
+    "license_required", "overwrite", "key_id", "password",
+}
 SETTINGS_KEYS = {
     "railworks_root", "library_roots", "max_retries", "retry_delay",
     "sevenzip_path", "keys_file", "scanner_state_path",
     "trash_on_uninstall", "exe_timeout", "overwrite_on_install",
+    "hub_url", "hub_token",
 }
 MIME = {
     ".html": "text/html; charset=utf-8",
@@ -36,9 +46,19 @@ MIME = {
 
 
 class ApiError(Exception):
-    def __init__(self, message: str, status: int = 400):
+    def __init__(self, message: str, status: int = 400, result: dict | None = None):
         super().__init__(message)
         self.status = status
+        self.result = result
+
+
+class InstallStop(Exception):
+    """An install run stopped early; the request itself completed with a report."""
+
+    def __init__(self, message: str, result: dict):
+        super().__init__(message)
+        self.message = str(message)
+        self.result = result
 
 
 def _summary(store, overview: dict | None = None) -> dict:
@@ -66,7 +86,7 @@ def _summary(store, overview: dict | None = None) -> dict:
 
 
 def _settings_public(store) -> dict:
-    settings = store.all_settings()
+    settings = _public_settings(store)
     sevenzip = config.find_sevenzip(store)
     root_status = config.inspect_railworks(settings.get("railworks_root", ""))
     scanner_path = settings.get("scanner_state_path") or config.default_scanner_state_path()
@@ -122,7 +142,7 @@ def _export(store, include_keys: bool) -> dict:
         "app": "TscModManager",
         "version": APP_VERSION,
         "exported_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
-        "settings": store.all_settings(),
+        "settings": _public_settings(store),
         "mods": [],
         "scans": [],
     }
@@ -173,6 +193,535 @@ def _job_snapshot(job: dict) -> dict:
     if snapshot.get("result"):
         snapshot["result"] = dict(snapshot["result"])
     return snapshot
+
+
+def _public_settings(store) -> dict:
+    """Settings safe for the browser: the hub token itself is never included."""
+    settings = store.all_settings()
+    token = settings.pop("hub_token", "")
+    settings["hub_token_set"] = bool(token)
+    return settings
+
+
+def _positive_int(value, name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise ApiError(f"{name} must be a positive integer.")
+    return value
+
+
+def _positive_int_from_path(text: str) -> int:
+    if not str(text).isdigit():
+        raise ApiError("Mod id must be a positive integer.")
+    value = int(text)
+    if value <= 0:
+        raise ApiError("Mod id must be a positive integer.")
+    return value
+
+
+def _hub_client(store) -> hub_mod.HubClient:
+    url = store.get_setting("hub_url", "").strip()
+    token = store.get_setting("hub_token", "")
+    if not url:
+        raise ApiError("No hub URL is configured. Save the hub URL first.")
+    if not token:
+        raise ApiError("No hub token is stored. Save a hub token first.")
+    try:
+        return hub_mod.HubClient(url, token)
+    except ValueError as exc:
+        raise ApiError(str(exc)) from None
+
+
+def _hub_error(exc: hub_mod.HubError, *, test: bool = False) -> ApiError:
+    message = exc.message or "The hub request failed."
+    status = exc.status
+    if test and status in (401, 403):
+        return ApiError(message, 401)
+    if status == 400:
+        return ApiError(message, 400)
+    if status == 404:
+        return ApiError(message, 404)
+    if status == 409:
+        return ApiError(message, 409)
+    if status == 413:
+        return ApiError(message, 413)
+    return ApiError(message, 502)
+
+
+def _hub_list(store) -> list:
+    client = _hub_client(store)
+    try:
+        return client.list_mods()
+    except hub_mod.HubError as exc:
+        raise _hub_error(exc) from None
+
+
+def _hub_test(store) -> dict:
+    client = _hub_client(store)
+    try:
+        health = client.health()
+    except hub_mod.HubError as exc:
+        raise _hub_error(exc, test=True) from None
+    except ValueError as exc:
+        raise ApiError(str(exc)) from None
+    if not isinstance(health, dict) or health.get("ok") is not True:
+        raise ApiError("The hub health check did not report ok.", 502)
+    return {"ok": True, "version": str(health.get("version") or "")}
+
+
+def _hub_plan(store, mod_id: int) -> dict:
+    client = _hub_client(store)
+    try:
+        plan = client.plan(mod_id)
+    except hub_mod.HubError as exc:
+        raise _hub_error(exc) from None
+    if not isinstance(plan, dict):
+        raise ApiError("The hub returned an invalid install plan.", 502)
+    return plan
+
+
+def _installed_shas(store) -> set[str]:
+    return {
+        str(mod.get("source_sha256") or "").lower()
+        for mod in store.list_mods()
+        if mod.get("status") == "installed" and mod.get("source_sha256")
+    }
+
+
+def _annotate_plan(store, plan: dict) -> dict:
+    """Mark planned packages that already match an installed mod's SHA-256."""
+    known = _installed_shas(store)
+    for item in plan.get("mods") or []:
+        if isinstance(item, dict) and "installed" not in item:
+            item["installed"] = str(item.get("sha256") or "").lower() in known
+    return plan
+
+
+def _optional_text(body: dict, name: str, *, limit: int = 512) -> str:
+    if name not in body or body[name] is None:
+        return ""
+    value = body[name]
+    if not isinstance(value, str):
+        raise ApiError(f"{name} must be text.")
+    if len(value) > limit:
+        raise ApiError(f"{name} is too long.")
+    return value.strip()
+
+
+def _sha256_stream(path: Path) -> str:
+    digest = hashlib.sha256()
+    with open(path, "rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _hub_upload(store, body: dict) -> dict:
+    raw_path = body.get("path")
+    if not isinstance(raw_path, str) or not raw_path.strip():
+        raise ApiError("Choose a package file to upload.")
+    package = Path(raw_path.strip().strip('"')).expanduser()
+    if package.is_symlink():
+        raise ApiError("Choose the package file itself, not a link.")
+    if not package.is_file():
+        raise ApiError("Package file not found.")
+    suffix = package.suffix.casefold()
+    if suffix not in hub_mod.PACKAGE_EXTS:
+        raise ApiError("Unsupported package type. Allowed: " + ", ".join(hub_mod.PACKAGE_EXTS))
+    try:
+        size = int(package.stat().st_size)
+    except OSError as exc:
+        raise ApiError(f"Package file could not be read: {exc}") from None
+    if size <= 0:
+        raise ApiError("Package file is empty.")
+    if size > HUB_MAX_UPLOAD_BYTES:
+        raise ApiError("Package is larger than the 2048 MB upload limit.")
+    digest = _sha256_stream(package)
+    meta: dict = {"filename": package.name, "size": size, "sha256": digest}
+    for field, limit in (("name", 512), ("version", 128), ("provider", 256),
+                         ("product", 256), ("category", 128)):
+        value = _optional_text(body, field, limit=limit)
+        if value:
+            meta[field] = value
+    dependencies = body.get("dependencies")
+    if dependencies is not None:
+        if not isinstance(dependencies, list):
+            raise ApiError("dependencies must be a list of hub mod slugs.")
+        cleaned: list[str] = []
+        for item in dependencies:
+            if not isinstance(item, str) or not item.strip():
+                raise ApiError("dependencies must be a list of hub mod slugs.")
+            slug = item.strip()
+            if len(slug) > 200:
+                raise ApiError("A dependency slug is too long.")
+            if slug not in cleaned:
+                cleaned.append(slug)
+        meta["dependencies"] = cleaned
+    localised = body.get("localised")
+    if localised is not None:
+        if not isinstance(localised, str):
+            raise ApiError("localised must be text.")
+        if len(localised.encode("utf-8")) > LOCALISATION_MAX_BYTES:
+            raise ApiError("localised text is too large (64 KiB maximum).")
+        if localised.strip():
+            meta["localised"] = localised
+    try:
+        if int(package.stat().st_size) != size:
+            raise ApiError("Package changed while it was being prepared. Try again.")
+    except OSError as exc:
+        raise ApiError(f"Package file could not be read: {exc}") from None
+    client = _hub_client(store)
+    try:
+        created = client.create_mod(meta)
+    except hub_mod.HubError as exc:
+        raise _hub_error(exc) from None
+    try:
+        hub_id = _positive_int(created.get("id"), "hub id")
+    except ApiError:
+        raise ApiError("The hub returned an invalid mod id.", 502) from None
+    try:
+        client.upload_package(hub_id, package, expected_sha256=digest, expected_size=size)
+    except hub_mod.HubError as exc:
+        if exc.status == 409:
+            raise ApiError(exc.message, 409) from None
+        if exc.status == 413:
+            raise ApiError(exc.message, 413) from None
+        raise ApiError(exc.message, 502) from None
+    store.log("hub.upload", f"{package.name} ({size} bytes) -> hub mod {hub_id}")
+    mod = None
+    try:
+        mod = client.get_mod(hub_id)
+    except hub_mod.HubError:
+        mod = None
+    if not isinstance(mod, dict):
+        mod = dict(created)
+        mod.update({"filename": package.name, "size_bytes": size, "sha256": digest})
+    mod.setdefault("id", hub_id)
+    return {"ok": True, "mod": mod}
+
+
+def _localisation_parse(body: dict) -> dict:
+    text = body.get("text")
+    fragments = body.get("fragments")
+    if text is not None and fragments is not None:
+        raise ApiError("Provide either text or fragments, not both.")
+    if text is None and fragments is None:
+        raise ApiError("Provide text or fragments.")
+    source = text if text is not None else fragments
+    if text is not None and not isinstance(text, str):
+        raise ApiError("text must be text.")
+    if fragments is not None and not isinstance(fragments, (dict, list)):
+        raise ApiError("fragments must be an object or a list.")
+    try:
+        if text is not None:
+            raw_size = len(text.encode("utf-8"))
+        else:
+            raw_size = len(json.dumps(fragments, ensure_ascii=False).encode("utf-8"))
+    except (TypeError, ValueError):
+        raise ApiError("fragments are not valid JSON values.") from None
+    if raw_size > LOCALISATION_MAX_BYTES:
+        raise ApiError("Localisation input is too large (64 KiB maximum).", 413)
+    try:
+        from . import localisation
+    except ImportError:
+        raise ApiError("The localisation parser is not available.", 503) from None
+    try:
+        parsed = localisation.parse_fragment(source)
+    except Exception:
+        raise ApiError("Could not parse the localisation text.") from None
+    if not isinstance(parsed, dict):
+        raise ApiError("The localisation parser returned an unexpected result.", 500)
+    return {"ok": True, **parsed}
+
+
+def _validate_install_overrides(raw) -> dict:
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise ApiError("overrides must be an object.")
+    out: dict = {}
+    for key, value in raw.items():
+        if key not in INSTALL_OVERRIDE_KEYS:
+            raise ApiError(f"Unsupported install override: {key}")
+        if key in ("name", "version", "provider", "product", "category", "notes"):
+            if not isinstance(value, str):
+                raise ApiError(f"{key} must be text.")
+            if len(value) > 1024:
+                raise ApiError(f"{key} is too long.")
+            out[key] = value.strip()
+        elif key in ("license_required", "overwrite"):
+            if type(value) is not bool:
+                raise ApiError(f"{key} must be true or false.")
+            out[key] = value
+        elif key == "password":
+            if not isinstance(value, str):
+                raise ApiError("password must be text.")
+            if value:
+                out[key] = value
+        elif key == "key_id":
+            if value is None or value == "":
+                continue
+            out[key] = _positive_int(value, "key_id")
+    return out
+
+
+def _preview_key(store, body: dict, overrides: dict) -> int | None:
+    """Resolve preview key options without ever logging or returning the value."""
+    raw_key = body.get("key_id")
+    key_id = None
+    if raw_key is not None and raw_key != "":
+        key_id = _positive_int(raw_key, "key_id")
+    password = body.get("password")
+    if password is None:
+        password = ""
+    if not isinstance(password, str):
+        raise ApiError("password must be text.")
+    if "password" in overrides:
+        legacy = overrides.pop("password")
+        if not isinstance(legacy, str):
+            raise ApiError("password must be text.")
+        if not password:
+            password = legacy
+    if password and key_id is not None:
+        raise ApiError("Choose either a stored license key or a typed key/password, not both.")
+    if key_id is not None:
+        row = store.get_key(key_id)
+        if not row or not str(row.get("value") or ""):
+            raise ApiError("Stored license key not found.")
+        overrides["password"] = str(row["value"])
+    elif password:
+        overrides["password"] = password
+    return key_id
+
+
+def _redact_secret(text: str, secret: str) -> str:
+    message = str(text or "")
+    if secret:
+        message = message.replace(secret, "[redacted]")
+    return message
+
+
+def _dependency_label(item) -> str:
+    if isinstance(item, dict):
+        label = item.get("slug") or item.get("name") or item.get("id") or ""
+    else:
+        label = item
+    return str(label).strip()[:200] or "(unknown)"
+
+
+def _plan_entry(entry, index: int) -> dict:
+    if not isinstance(entry, dict):
+        raise ApiError("The hub install plan contains an invalid entry.", 502)
+    try:
+        hub_id = _positive_int(entry.get("id"), "plan mod id")
+    except ApiError:
+        raise ApiError("The hub install plan contains an invalid mod id.", 502) from None
+    sha = str(entry.get("sha256") or "").strip().lower()
+    if len(sha) != 64 or any(ch not in "0123456789abcdef" for ch in sha):
+        raise ApiError(f"The hub install plan has no valid checksum for mod {hub_id}.", 502)
+    raw_size = entry.get("size") if entry.get("size") is not None else entry.get("size_bytes")
+    try:
+        size = int(raw_size)
+    except (TypeError, ValueError):
+        raise ApiError(f"The hub install plan has no valid size for mod {hub_id}.", 502) from None
+    if size <= 0:
+        raise ApiError(f"The hub install plan has no valid size for mod {hub_id}.", 502)
+    filename = str(entry.get("filename") or "")
+    suffix = Path(filename).suffix.casefold()
+    if suffix not in hub_mod.PACKAGE_EXTS:
+        raise ApiError(f"The hub install plan has an unsupported package type for mod {hub_id}.", 502)
+    name = entry.get("name") or entry.get("parsed_name") or entry.get("slug") or f"hub-{hub_id}"
+    version = entry.get("version")
+    if version is None:
+        version = entry.get("parsed_version") or ""
+
+    def text_of(key: str) -> str:
+        value = entry.get(key)
+        return str(value).strip()[:256] if isinstance(value, str) else ""
+
+    return {
+        "id": hub_id,
+        "slug": str(entry.get("slug") or "").strip()[:200],
+        "name": str(name).strip()[:512] or f"hub-{hub_id}",
+        "version": str(version).strip()[:128],
+        "provider": text_of("provider"),
+        "product": text_of("product"),
+        "category": text_of("category"),
+        "sha256": sha,
+        "size": size,
+        "suffix": suffix,
+    }
+
+
+def _hub_install_summary(records: list[dict]) -> dict:
+    mods = [dict(record) for record in records]
+    return {
+        "mods": mods,
+        "results": mods,
+        "installed": sum(1 for record in mods if record["status"] == "installed"),
+        "skipped": sum(1 for record in mods if record["status"] == "skipped"),
+        "failed": sum(1 for record in mods if record["status"] == "failed"),
+    }
+
+
+def _log_hub_install(store, record: dict) -> None:
+    detail = f"{record['name']} v{record['version']}: {record['status']} (hub mod {record['id']})"
+    if record["status"] == "installed" and record.get("local_mod_id") is not None:
+        detail += f", local mod {record['local_mod_id']}"
+    store.log("hub.install", detail, "warning" if record["status"] == "failed" else "info")
+
+
+def _hub_install(store, mod_id: int, raw_overrides) -> dict:
+    overrides = _validate_install_overrides(raw_overrides)
+    key_id = overrides.get("key_id")
+    password = str(overrides.get("password") or "")
+    if password and key_id is not None:
+        raise ApiError("Choose either a stored license key or a typed key/password, not both.")
+    secret = ""
+    if key_id is not None:
+        row = store.get_key(key_id)
+        if not row or not str(row.get("value") or ""):
+            raise ApiError("Stored license key not found.")
+        secret = str(row["value"])
+    elif password:
+        secret = password
+    user_values = {k: v for k, v in overrides.items() if k not in ("key_id", "password")}
+    client = _hub_client(store)
+    try:
+        plan = client.plan(mod_id)
+    except hub_mod.HubError as exc:
+        raise _hub_error(exc) from None
+    if not isinstance(plan, dict):
+        raise ApiError("The hub returned an invalid install plan.", 502)
+    missing = plan.get("missing") or []
+    cycle = plan.get("cycle") or []
+    if plan.get("installable") is not True or missing or cycle:
+        parts = []
+        if isinstance(missing, list) and missing:
+            parts.append("missing dependencies: " + ", ".join(_dependency_label(m) for m in missing))
+        if isinstance(cycle, list) and cycle:
+            parts.append("dependency cycle: " + " -> ".join(_dependency_label(c) for c in cycle))
+        message = "The hub cannot install this mod" + (": " + "; ".join(parts) if parts else ".")
+        raise ApiError(message, 409)
+    raw_mods = plan.get("mods")
+    if not isinstance(raw_mods, list) or not raw_mods:
+        raise ApiError("The hub returned an empty install plan.", 502)
+    entries = [_plan_entry(item, index) for index, item in enumerate(raw_mods)]
+    ids = [entry["id"] for entry in entries]
+    if len(set(ids)) != len(ids):
+        raise ApiError("The hub install plan lists a mod more than once.", 502)
+    if entries[-1]["id"] != mod_id:
+        raise ApiError("The hub install plan does not end with the selected mod.", 502)
+    installed_shas = _installed_shas(store)
+    records = [
+        {"id": entry["id"], "slug": entry["slug"], "name": entry["name"],
+         "version": entry["version"], "sha256": entry["sha256"], "status": "pending"}
+        for entry in entries
+    ]
+    tmp_dir = tempfile.mkdtemp(prefix="tscmm-hub-")
+    try:
+        try:
+            os.chmod(tmp_dir, 0o700)
+        except OSError:
+            pass
+        tmp_path = Path(tmp_dir)
+        downloads: dict[int, Path] = {}
+        # Download and verify every package before anything is installed. A
+        # failure here stops the whole install with nothing committed.
+        for index, (entry, record) in enumerate(zip(entries, records)):
+            if entry["sha256"] in installed_shas:
+                record["status"] = "skipped"
+                record["reason"] = "Already installed"
+                continue
+            destination = tmp_path / f"{index:02d}{entry['suffix']}"
+            try:
+                info = client.download_package(
+                    entry["id"], destination,
+                    expected_sha256=entry["sha256"], max_bytes=entry["size"],
+                )
+            except hub_mod.HubError as exc:
+                record["status"] = "failed"
+                record["error"] = _redact_secret(exc.message, secret)
+                raise InstallStop(
+                    f"Could not download {entry['name']}: {record['error']}",
+                    _hub_install_summary(records),
+                ) from None
+            if (int(info.get("size", -1)) != entry["size"]
+                    or str(info.get("sha256", "")).lower() != entry["sha256"]):
+                record["status"] = "failed"
+                record["error"] = "Package size or checksum did not match the hub plan."
+                raise InstallStop(
+                    f"Could not verify {entry['name']}: package size or checksum did not match.",
+                    _hub_install_summary(records),
+                )
+            downloads[entry["id"]] = destination
+        # Analyse and commit in dependency-first order; stop at the first failure.
+        for entry, record in zip(entries, records):
+            if record["status"] == "skipped":
+                continue
+            local_package = downloads.get(entry["id"])
+            if local_package is None:
+                record["status"] = "failed"
+                record["error"] = "Package was not downloaded."
+                raise InstallStop(
+                    f"Could not install {entry['name']}: package was not downloaded.",
+                    _hub_install_summary(records),
+                )
+            selected = entry["id"] == mod_id
+            base_overrides: dict = {}
+            if entry["name"]:
+                base_overrides["name"] = entry["name"]
+            if entry["version"]:
+                base_overrides["version"] = entry["version"]
+            if entry["provider"]:
+                base_overrides["provider"] = entry["provider"]
+            if entry["product"]:
+                base_overrides["product"] = entry["product"]
+            if entry["category"]:
+                base_overrides["category"] = entry["category"]
+            if selected:
+                base_overrides.update(user_values)
+            analyze_overrides = dict(base_overrides)
+            commit_overrides = dict(base_overrides)
+            if selected and secret:
+                analyze_overrides["password"] = secret
+            if selected and key_id is not None:
+                commit_overrides["key_id"] = key_id
+            token = None
+            try:
+                local_plan = analyze(store, str(local_package), overrides=analyze_overrides)
+                token = local_plan.get("token")
+                commit_result = commit(store, token, commit_overrides)
+            except Exception as exc:
+                if token:
+                    try:
+                        discard_plan(token)
+                    except Exception:
+                        pass
+                record["status"] = "failed"
+                record["error"] = (_redact_secret(str(exc), secret)
+                                   or "The installer could not install this package.")
+                _log_hub_install(store, record)
+                raise InstallStop(
+                    f"Installing {entry['name']} failed: {record['error']}",
+                    _hub_install_summary(records),
+                ) from None
+            if commit_result.get("failed") or commit_result.get("status") != "installed":
+                record["status"] = "failed"
+                record["local_mod_id"] = commit_result.get("mod_id")
+                failed_files = commit_result.get("failed") or []
+                record["error"] = f"Installer reported {len(failed_files)} failed file(s)."
+                _log_hub_install(store, record)
+                raise InstallStop(
+                    f"Installing {entry['name']} was incomplete: {record['error']}",
+                    _hub_install_summary(records),
+                )
+            record["status"] = "installed"
+            record["local_mod_id"] = commit_result.get("mod_id")
+            installed_shas.add(entry["sha256"])
+            _log_hub_install(store, record)
+        return _hub_install_summary(records)
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
 def _start_scan_job(server, root: str, route_ids, include_scenarios: bool) -> str:
@@ -407,6 +956,65 @@ class Handler(BaseHTTPRequestHandler):
             self.server.registry_in_flight = False
             self.server.registry_lock.release()
 
+    def _handle_hub_install(self) -> None:
+        """Install a hub mod and its dependency chain.
+
+        This is deliberately not serialised under the global operation lock:
+        it runs on its own single-flight lock so a second request gets an
+        immediate 409 instead of queueing behind a long install.
+        """
+        if not self._local_allowed():
+            self._send_json({"ok": False, "error": "Use the local app to access the API."}, 403)
+            return
+        try:
+            body = self._read_json()
+            mod_id = _positive_int(body.get("id"), "id")
+            overrides = body.get("overrides")
+            if overrides is not None and not isinstance(overrides, dict):
+                raise ApiError("overrides must be an object.")
+        except ApiError as exc:
+            self._send_json({"ok": False, "error": str(exc)}, exc.status)
+            return
+        if not self.server.hub_install_lock.acquire(blocking=False):
+            self._send_json({
+                "ok": False,
+                "error": "A hub install is already running. Wait for it to finish.",
+            }, 409)
+            return
+        store = None
+        payload = None
+        status = 200
+        try:
+            self.server.hub_install_in_flight = True
+            store = Store(self.server.db_path)
+            try:
+                result = _hub_install(store, mod_id, overrides)
+                payload = {"ok": True, "result": result}
+            except InstallStop as exc:
+                payload = {"ok": True, "result": exc.result, "message": exc.message}
+                status = 200
+            except ApiError as exc:
+                payload = {"ok": False, "error": str(exc)}
+                if exc.result is not None:
+                    payload["result"] = exc.result
+                status = exc.status
+            except (ValueError, KeyError) as exc:
+                payload = {"ok": False, "error": str(exc)}
+                status = 400
+            except Exception:
+                traceback.print_exc()
+                payload = {"ok": False, "error": "Hub install failed unexpectedly."}
+                status = 500
+        finally:
+            if store is not None:
+                store.close()
+            self.server.hub_install_in_flight = False
+            self.server.hub_install_lock.release()
+        if payload is None:
+            payload = {"ok": False, "error": "Hub install failed unexpectedly."}
+            status = 500
+        self._send_json(payload, status)
+
     # -- GET --------------------------------------------------------------
     def do_GET(self):
         parsed = urllib.parse.urlparse(self.path)
@@ -435,6 +1043,28 @@ class Handler(BaseHTTPRequestHandler):
                         for m in overview["mods"]
                     ],
                 }
+            if path == "/api/settings":
+                return {"ok": True, "warnings": [], "config": _settings_public(store)}
+            if path == "/api/hub/mods":
+                return {"ok": True, "mods": _hub_list(store)}
+            if path.startswith("/api/hub/mods/") and path.endswith("/plan"):
+                parts = path.strip("/").split("/")
+                if len(parts) == 5:
+                    hub_id = _positive_int_from_path(parts[3])
+                    plan = _annotate_plan(store, _hub_plan(store, hub_id))
+                    return {"ok": True, **plan, "plan": plan}
+                raise ApiError("Unknown API endpoint", 404)
+            if path.startswith("/api/hub/mods/"):
+                parts = path.strip("/").split("/")
+                if len(parts) == 4:
+                    hub_id = _positive_int_from_path(parts[3])
+                    client = _hub_client(store)
+                    try:
+                        mod = client.get_mod(hub_id)
+                    except hub_mod.HubError as exc:
+                        raise _hub_error(exc) from None
+                    return {"ok": True, "mod": mod}
+                raise ApiError("Unknown API endpoint", 404)
             if path == "/api/mods":
                 mods = scanner.build_overview(store)["mods"]
                 if query.get("removed") == ["1"]:
@@ -510,6 +1140,9 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/registry/register":
             self._handle_registry_register()
             return
+        if path == "/api/hub/install":
+            self._handle_hub_install()
+            return
 
         def handle(store: Store):
             body = self._read_json()
@@ -521,13 +1154,21 @@ class Handler(BaseHTTPRequestHandler):
                 overrides = dict(body.get("overrides") or {})
                 if body.get("update_mod_id"):
                     overrides["update_mod_id"] = int(body["update_mod_id"])
-                if body.get("password"):
-                    overrides["password"] = str(body["password"])
+                key_id = _preview_key(store, body, overrides)
                 plan = analyze(store, source, overrides=overrides)
                 if expected_hash and plan["source_sha256"].lower() != expected_hash:
                     discard_plan(plan["token"])
                     raise ApiError("Selected package does not match the manifest checksum.")
-                return {"ok": True, "plan": plan}
+                response = {"ok": True, "plan": plan}
+                if key_id is not None:
+                    response["key_id"] = key_id
+                return response
+            if path == "/api/hub/test":
+                return _hub_test(store)
+            if path == "/api/hub/upload":
+                return _hub_upload(store, body)
+            if path == "/api/localisation/parse":
+                return _localisation_parse(body)
             if path == "/api/install/commit":
                 token = str(body.get("token") or "")
                 if not token:
@@ -606,6 +1247,32 @@ class Handler(BaseHTTPRequestHandler):
                 return {"ok": True, **result}
             if path == "/api/settings":
                 warnings: list[str] = []
+                hub_clear = False
+                if "hub_token_clear" in body:
+                    if type(body.get("hub_token_clear")) is not bool:
+                        raise ApiError("hub_token_clear must be true or false.")
+                    hub_clear = bool(body["hub_token_clear"])
+                new_hub_token = ""
+                if "hub_token" in body:
+                    raw_token = body["hub_token"]
+                    if raw_token is None:
+                        raw_token = ""
+                    if not isinstance(raw_token, str):
+                        raise ApiError("hub_token must be text.")
+                    new_hub_token = raw_token.strip()
+                    if len(new_hub_token) > 4096 or any(
+                        ord(ch) < 0x21 or ord(ch) > 0x7E for ch in new_hub_token
+                    ):
+                        raise ApiError("hub_token contains invalid characters.")
+                if hub_clear and new_hub_token:
+                    raise ApiError("Provide either a new hub token or hub_token_clear, not both.")
+                if "hub_url" in body:
+                    raw_url = body["hub_url"]
+                    if raw_url is None:
+                        raw_url = ""
+                    if not isinstance(raw_url, str):
+                        raise ApiError("hub_url must be text.")
+                    body["hub_url"] = raw_url.strip()
                 if "railworks_root" in body:
                     with self.server.jobs_lock:
                         if any(j.get("state") == "running" for j in self.server.jobs.values()):
@@ -622,7 +1289,16 @@ class Handler(BaseHTTPRequestHandler):
                 for key, value in body.items():
                     if key not in SETTINGS_KEYS:
                         continue
-                    if key == "library_roots":
+                    if key == "hub_token":
+                        continue
+                    if key == "hub_url":
+                        if value:
+                            try:
+                                value = hub_mod.validate_base_url(value)
+                            except ValueError as exc:
+                                raise ApiError(str(exc))
+                        store.set_setting(key, value)
+                    elif key == "library_roots":
                         roots = config.parse_library_roots(value)
                         for root in roots:
                             if not Path(root).is_dir():
@@ -636,12 +1312,18 @@ class Handler(BaseHTTPRequestHandler):
                         store.set_setting(key, str(number))
                     else:
                         store.set_setting(key, str(value))
+                if new_hub_token:
+                    store.set_setting("hub_token", new_hub_token)
+                elif hub_clear:
+                    store.set_setting("hub_token", "")
                 if "railworks_root" in body:
                     status = config.inspect_railworks(store.get_setting("railworks_root", ""))
                     if not status["valid"]:
                         warnings.append(status["message"])
                     scanner.ArchiveIndex.invalidate()
-                store.log("settings.update", ", ".join(sorted(k for k in body if k in SETTINGS_KEYS)))
+                store.log("settings.update", ", ".join(sorted(
+                    k for k in body if k in SETTINGS_KEYS or k == "hub_token_clear"
+                )))
                 return {"ok": True, "warnings": warnings, "config": _settings_public(store)}
             if path == "/api/updates/check":
                 result = updates.check(store, str(body.get("manifest_path") or ""))
@@ -657,6 +1339,10 @@ class Handler(BaseHTTPRequestHandler):
                 if self.server.registry_in_flight:
                     raise ApiError(
                         "A registry update is waiting for Windows. Finish that prompt before resetting.", 409,
+                    )
+                if self.server.hub_install_in_flight:
+                    raise ApiError(
+                        "A hub install is running. Wait for it to finish before resetting.", 409,
                     )
                 with self.server.jobs_lock:
                     if any(j.get("state") == "running" for j in self.server.jobs.values()):
@@ -697,6 +1383,8 @@ class ModManagerServer(ThreadingHTTPServer):
         self.jobs_lock = threading.RLock()
         self.registry_lock = threading.Lock()
         self.registry_in_flight = False
+        self.hub_install_lock = threading.Lock()
+        self.hub_install_in_flight = False
 
 
 def serve(port: int = 8765, host: str = "127.0.0.1", db_path: str | None = None) -> ModManagerServer:

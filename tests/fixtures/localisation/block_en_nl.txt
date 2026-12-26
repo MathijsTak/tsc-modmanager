@@ -1,0 +1,7 @@
+# Synthetic cUserLocalisedString fragment (not from a real package).
+
+cUserLocalisedString
+{
+    en = "[V2.0] -> Apeldoorn -> Amersfoort -> Utrecht"
+    nl = "Apeldoorn -> Amersfoort -> Utrecht"
+}

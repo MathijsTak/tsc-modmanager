@@ -1,0 +1,6 @@
+# Synthetic fragment with only a German value; the parser must fall back to it.
+
+cUserLocalisedString
+{
+    de = "Deutschland V2.5"
+}

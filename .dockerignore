@@ -1,0 +1,43 @@
+# Git and local release output
+.git/
+.gitignore
+dist/
+inspect/
+
+# Python caches
+__pycache__/
+**/__pycache__/
+*.py[cod]
+*.pyd
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Databases and runtime data
+*.db
+*.sqlite
+*.sqlite3
+*-wal
+*-shm
+*-journal
+hub-data/
+hub/packages/
+data/
+
+# Secrets and local environment
+.env
+.env.*
+hub/.env.example
+
+# Not needed in the build context (Dockerfile copies explicit paths)
+tests/
+web/
+agile/
+tools/
+agents/
+*.zip
+*.7z
+*.rar
+*.exe
+*.dll
+TSC-ModManager.bat

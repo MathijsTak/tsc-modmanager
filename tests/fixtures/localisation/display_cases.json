@@ -1,0 +1,198 @@
+[
+  {
+    "input": "[V2.0] -> Apeldoorn -> Amersfoort -> Utrecht",
+    "name": "Apeldoorn -> Amersfoort -> Utrecht",
+    "version": "2.0",
+    "version_raw": "V2.0",
+    "segments": ["Apeldoorn", "Amersfoort", "Utrecht"]
+  },
+  {
+    "input": "'t Hart van Nederland V2.0",
+    "name": "'t Hart van Nederland",
+    "version": "2.0",
+    "version_raw": "V2.0",
+    "segments": ["'t Hart van Nederland"]
+  },
+  {
+    "input": "[v1.2.3] Foo",
+    "name": "Foo",
+    "version": "1.2.3",
+    "version_raw": "v1.2.3",
+    "segments": ["Foo"]
+  },
+  {
+    "input": "Foo",
+    "name": "Foo",
+    "version": "",
+    "version_raw": "",
+    "segments": ["Foo"]
+  },
+  {
+    "input": "V2.0",
+    "name": "",
+    "version": "2.0",
+    "version_raw": "V2.0",
+    "segments": []
+  },
+  {
+    "input": "Village Line",
+    "name": "Village Line",
+    "version": "",
+    "version_raw": "",
+    "segments": ["Village Line"]
+  },
+  {
+    "input": "[v2.0] -> Amsterdam",
+    "name": "Amsterdam",
+    "version": "2.0",
+    "version_raw": "v2.0",
+    "segments": ["Amsterdam"]
+  },
+  {
+    "input": "[V 2.0] -> Amsterdam",
+    "name": "Amsterdam",
+    "version": "2.0",
+    "version_raw": "V 2.0",
+    "segments": ["Amsterdam"]
+  },
+  {
+    "input": "[Version 2.0] -> Amsterdam",
+    "name": "Amsterdam",
+    "version": "2.0",
+    "version_raw": "Version 2.0",
+    "segments": ["Amsterdam"]
+  },
+  {
+    "input": "[2.0] -> Amsterdam",
+    "name": "Amsterdam",
+    "version": "2.0",
+    "version_raw": "2.0",
+    "segments": ["Amsterdam"]
+  },
+  {
+    "input": "Amsterdam v2.0",
+    "name": "Amsterdam",
+    "version": "2.0",
+    "version_raw": "v2.0",
+    "segments": ["Amsterdam"]
+  },
+  {
+    "input": "Amsterdam Version 2.0",
+    "name": "Amsterdam",
+    "version": "2.0",
+    "version_raw": "Version 2.0",
+    "segments": ["Amsterdam"]
+  },
+  {
+    "input": "[V2.0]",
+    "name": "",
+    "version": "2.0",
+    "version_raw": "V2.0",
+    "segments": []
+  },
+  {
+    "input": "Version 2.0",
+    "name": "",
+    "version": "2.0",
+    "version_raw": "Version 2.0",
+    "segments": []
+  },
+  {
+    "input": "  [V2.0]   ->   Apeldoorn   ->   ->   Amersfoort ->  ",
+    "name": "Apeldoorn -> Amersfoort",
+    "version": "2.0",
+    "version_raw": "V2.0",
+    "segments": ["Apeldoorn", "Amersfoort"]
+  },
+  {
+    "input": "-> Foo -> Bar ->",
+    "name": "Foo -> Bar",
+    "version": "",
+    "version_raw": "",
+    "segments": ["Foo", "Bar"]
+  },
+  {
+    "input": "D'Angelo's Route V1.2",
+    "name": "D'Angelo's Route",
+    "version": "1.2",
+    "version_raw": "V1.2",
+    "segments": ["D'Angelo's Route"]
+  },
+  {
+    "input": "Foo -> V2.0",
+    "name": "Foo",
+    "version": "2.0",
+    "version_raw": "V2.0",
+    "segments": ["Foo"]
+  },
+  {
+    "input": "Route 2024",
+    "name": "Route 2024",
+    "version": "",
+    "version_raw": "",
+    "segments": ["Route 2024"]
+  },
+  {
+    "input": "REV2.0 Route",
+    "name": "REV2.0 Route",
+    "version": "",
+    "version_raw": "",
+    "segments": ["REV2.0 Route"]
+  },
+  {
+    "input": "HV2.0",
+    "name": "HV2.0",
+    "version": "",
+    "version_raw": "",
+    "segments": ["HV2.0"]
+  },
+  {
+    "input": "Upgrade V2Fuel",
+    "name": "Upgrade V2Fuel",
+    "version": "",
+    "version_raw": "",
+    "segments": ["Upgrade V2Fuel"]
+  },
+  {
+    "input": "Foo 2.0",
+    "name": "Foo 2.0",
+    "version": "",
+    "version_raw": "",
+    "segments": ["Foo 2.0"]
+  },
+  {
+    "input": "2.0",
+    "name": "2.0",
+    "version": "",
+    "version_raw": "",
+    "segments": ["2.0"]
+  },
+  {
+    "input": "[2024] Route",
+    "name": "[2024] Route",
+    "version": "",
+    "version_raw": "",
+    "segments": ["[2024] Route"]
+  },
+  {
+    "input": "Cafe\u0301 Route V2.0",
+    "name": "Caf\u00e9 Route",
+    "version": "2.0",
+    "version_raw": "V2.0",
+    "segments": ["Caf\u00e9 Route"]
+  },
+  {
+    "input": "  Foo\t\tBar \n V1.0  ",
+    "name": "Foo Bar",
+    "version": "1.0",
+    "version_raw": "V1.0",
+    "segments": ["Foo Bar"]
+  },
+  {
+    "input": "Route 1234 Version 2.0",
+    "name": "Route 1234",
+    "version": "2.0",
+    "version_raw": "Version 2.0",
+    "segments": ["Route 1234"]
+  }
+]

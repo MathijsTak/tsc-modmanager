@@ -21,6 +21,7 @@
       <button class="nav-item" data-tab="fresh"><span>✦</span> Fresh Start</button>
       <button class="nav-item" data-tab="mods"><span>▤</span> Installed mods</button>
       <button class="nav-item" data-tab="install"><span>＋</span> Install package</button>
+      <button class="nav-item" data-tab="hub"><span>☁</span> Hub</button>
       <button class="nav-item" data-tab="scanner"><span>⌕</span> Scanner</button>
       <button class="nav-item" data-tab="routes"><span>⌖</span> Routes &amp; dependents</button>
       <button class="nav-item" data-tab="missing"><span>⚠</span> Missing assets <span id="nav-missing-badge" class="nav-badge hidden">0</span></button>
@@ -134,9 +135,18 @@
           <button class="btn" id="install-browse">Browse…</button>
           <button class="btn btn-primary" id="install-analyze">Analyse</button>
         </div>
-        <div class="row" style="margin-top:8px">
-          <input id="install-password" type="password" autocomplete="off" placeholder="Vendor key / archive password — asked before analysis when the package needs one">
+        <div class="grid-2" style="margin-top:8px">
+          <label class="field" for="install-key-select">Stored license key
+            <select id="install-key-select" aria-describedby="install-key-hint">
+              <option value="">No stored key</option>
+            </select>
+          </label>
+          <label class="field" for="install-password">One-off key / password
+            <input id="install-password" type="password" autocomplete="off" placeholder="Vendor key / archive password — asked before analysis when the package needs one">
+          </label>
         </div>
+        <p id="install-key-hint" class="muted small">Choose a stored license key or type a one-off key/password, not both. A stored key is used to open password-protected archives (ZIP/7z/RAR). For a vendor installer (EXE) that asks for a serial, the manager cannot fill it in automatically: open License keys, choose Copy and paste the key into the installer. Stored key values stay in the local backend and are never shown. After a successful preview the selected stored key is linked to the installed mod. Add keys under License keys to reuse them here.</p>
+        <div id="install-key-error" class="banner banner-bad hidden" role="alert"></div>
         <details class="help"><summary>Advanced mapping and ZIP encoding</summary>
           <label class="field">Explicit destination prefix (optional)<input id="install-target" placeholder="Assets/Provider/Product or Content/Routes/route-id"></label>
           <label class="field">Wrapper to strip (optional)<input id="install-wrapper" placeholder="Wrapper/RailWorks/"></label>
@@ -147,6 +157,82 @@
       </div>
       <div id="install-plan" class="hidden"></div>
       <div id="install-result" class="hidden"></div>
+    </section>
+
+    <section id="tab-hub" class="tab">
+      <div class="card" aria-labelledby="hub-conn-title">
+        <div class="card-head">
+          <h2 id="hub-conn-title">Hub connection</h2>
+          <span id="hub-status-pill" class="pill pill-muted">Not configured</span>
+        </div>
+        <p class="muted small">The hub stores mods and metadata on your TrueNAS/HexOS server. The token is sent only to your local manager backend and is never shown again. Remote access needs HTTPS through a trusted LAN, VPN or reverse proxy.</p>
+        <div class="hub-conn-grid">
+          <label class="field" for="hub-url">Hub URL
+            <input id="hub-url" type="url" inputmode="url" autocomplete="off" placeholder="http://truenas.local:8088">
+          </label>
+          <label class="field" for="hub-token">API token
+            <input id="hub-token" type="password" autocomplete="new-password" placeholder="Paste the hub API token">
+          </label>
+        </div>
+        <p id="hub-conn-detail" class="muted small">Enter the hub URL and token, then save.</p>
+        <div class="btn-row">
+          <button class="btn btn-primary" id="hub-save">Save</button>
+          <button class="btn" id="hub-test" disabled>Test connection</button>
+          <button class="btn btn-danger" id="hub-forget" disabled>Forget token</button>
+        </div>
+        <div id="hub-test-result" role="status"></div>
+      </div>
+
+      <div class="toolbar">
+        <input id="hub-mods-search" type="search" placeholder="Filter remote mods by name, provider, category…" aria-label="Filter remote mods">
+        <button class="btn" id="hub-mods-refresh" disabled>Refresh</button>
+      </div>
+      <div id="hub-mods-error" role="alert"></div>
+      <div class="card table-card">
+        <table class="data">
+          <thead><tr><th>Remote mod</th><th>Provider</th><th class="num">Size</th><th>Upload state</th><th>Dependencies</th></tr></thead>
+          <tbody id="hub-mods-body"></tbody>
+        </table>
+        <div id="hub-mods-empty" class="empty">Save the hub URL and token, then refresh to list remote mods.</div>
+      </div>
+
+      <div id="hub-mod-detail" class="card"><div class="empty">Select a remote mod to see its details, raw localisation text and dependency plan.</div></div>
+      <div id="hub-plan" class="hidden"></div>
+      <div id="hub-install-result" class="card hidden" role="status"></div>
+
+      <div class="card" aria-labelledby="hub-upload-title">
+        <div class="card-head">
+          <h2 id="hub-upload-title">Upload a local package</h2>
+          <span class="muted small">One explicit upload — nothing is uploaded automatically</span>
+        </div>
+        <label class="field" for="hub-upload-path">Local package path
+          <div class="row">
+            <input id="hub-upload-path" type="text" placeholder="C:\Mods\Route.zip">
+            <button class="btn" type="button" data-browse="file" data-target="hub-upload-path">Browse…</button>
+          </div>
+        </label>
+        <div class="hub-form-grid">
+          <label class="field" for="hub-upload-name">Name (optional)<input id="hub-upload-name" type="text" autocomplete="off"></label>
+          <label class="field" for="hub-upload-version">Version (optional)<input id="hub-upload-version" type="text" autocomplete="off"></label>
+          <label class="field" for="hub-upload-provider">Provider (optional)<input id="hub-upload-provider" type="text" autocomplete="off"></label>
+          <label class="field" for="hub-upload-product">Product (optional)<input id="hub-upload-product" type="text" autocomplete="off"></label>
+          <label class="field" for="hub-upload-category">Category (optional)<input id="hub-upload-category" type="text" autocomplete="off" placeholder="freeware or payware"></label>
+        </div>
+        <label class="field" for="hub-upload-deps">Dependencies — hub mods that must be installed first (optional)
+          <select id="hub-upload-deps" multiple size="5" aria-describedby="hub-upload-deps-hint"></select>
+        </label>
+        <p id="hub-upload-deps-hint" class="muted small">Select with Ctrl (or Cmd on macOS) for more than one; only mods in the current remote list are offered. Upload missing dependencies before this package.</p>
+        <label class="field" for="hub-upload-localised">Localisation fragment (optional)
+          <textarea id="hub-upload-localised" rows="3" placeholder="[V2.0] -> Apeldoorn -> Amersfoort -> Utrecht"></textarea>
+        </label>
+        <div id="hub-upload-parsed" class="banner" role="status">Paste a localisation fragment to preview the parsed name and version before uploading.</div>
+        <p id="hub-upload-localised-hint" class="muted small">When the fragment yields a name or version, it replaces the optional Name and Version fields above for this upload. A field the fragment leaves empty falls back to what you typed above.</p>
+        <div class="btn-row" style="margin-top:12px">
+          <button class="btn btn-primary" id="hub-upload-btn">Upload package</button>
+        </div>
+        <div id="hub-upload-progress" class="hidden" role="status"></div>
+        <div id="hub-upload-result" role="status"></div>
+      </div>
     </section>
 
     <section id="tab-scanner" class="tab">

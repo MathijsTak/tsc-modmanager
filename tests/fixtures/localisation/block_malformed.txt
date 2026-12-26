@@ -1,0 +1,13 @@
+// Synthetic block with comments, escapes, an unquoted value and malformed lines.
+
+cUserLocalisedString
+{
+    # English wins even though other languages follow it.
+    en = "Say \"Hello\" -> World V1.5" // trailing comment outside the quotes
+    nl = "Zeg 'Hallo' -> Wereld"
+    de = unquoted value is allowed
+    this line has no assignment
+    = "no tag on this line"
+    pt-BR = "Olá -> Mundo V9.9"
+    fr = "unterminated quote
+}

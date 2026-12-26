@@ -366,7 +366,9 @@ class UiDomAssertionTests(unittest.TestCase):
         self.assertIn("password:val('install-password')", self.js)
         self.assertRegex(self.js, r"/key\|password\|encrypt/i\.test\(e\.message\)")
         self.assertIn("askKey(e.message)", self.js)
-        self.assertIn('id="key-prompt-input" type="password"', self.js)
+        self.assertIn(
+            'id="key-prompt-input" type="password" autocomplete="off"', self.js
+        )
         self.assertNotIn("prompt(", self.js)
 
 

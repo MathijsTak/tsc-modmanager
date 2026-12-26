@@ -2,7 +2,9 @@
 
 A Windows-first, local browser GUI for managing Train Simulator Classic
 (RailWorks) add-ons. Preview package changes, track and verify installed
-files, and check saved route and scenario references.
+files, and check saved route and scenario references. An optional central hub
+(Docker) can hold a shared package library on a NAS; the local manager remains
+the only thing that installs into RailWorks.
 
 ## Quick start
 
@@ -133,14 +135,53 @@ find your install.
 
 ## Running the tests
 
+Run these from the repository root. The Python tests use disposable temp
+directories and synthetic fixtures; no real packages, keys or game files are
+needed.
+
 - Full Python suite:
   `python3 -m unittest discover -s tests -p 'test_*.py'`
+- Localisation parser only:
+  `python3 -m unittest tests.test_localisation -v`
+- Hub server only (auth, upload/download, checksums, plans):
+  `python3 -m unittest tests.test_hub_server -v`
+- Hub client, stored-key preview and independent Sprint 6 QA:
+  `python3 -m unittest tests.test_hub_client tests.test_key_selection tests.test_sprint6_qa -v`
+- Syntax and compile checks: `python3 -m compileall -q tscmod hub app.py`,
+  `node --check web/app.js`, `node --check hub/static/app.js`,
+  `node --check tests/gui-smoke.cjs`, `node --check tests/gui-smoke-hub.cjs`.
 - GUI smoke test: `node tests/gui-smoke.cjs`. It requires `linkedom` via
   `NODE_PATH` (point it at a directory that has `linkedom` installed) or an
-  installed dependency in the repo. This is a DOM/API smoke test, not a
-  browser render check.
-- Syntax checks: `python3 -m compileall -q tscmod app.py`,
-  `node --check web/app.js`, `node --check tests/gui-smoke.cjs`.
+  installed dependency in the repo. A reproducible POSIX example:
+
+  ```sh
+  npm install --prefix /tmp/tsc-gui-smoke linkedom
+  NODE_PATH=/tmp/tsc-gui-smoke/node_modules node tests/gui-smoke.cjs
+  ```
+
+  On Windows Command Prompt, set `NODE_PATH` first, for example
+  `set "NODE_PATH=C:\path\to\node_modules"`, then run
+  `node tests\gui-smoke.cjs`. This is a DOM/API smoke test, not a browser
+  render check.
+- Hub GUI smoke: `tests/gui-smoke-hub.cjs` is available and uses the same
+  `linkedom` install. It loads `hub/static/index.html` and
+  `hub/static/app.js` against a disposable hub server (it needs `python3` on
+  `PATH`) and checks sign-in, token storage, the mod list/detail view,
+  dependency plans, search and sign-out. After the `npm install` above:
+
+  ```sh
+  NODE_PATH=/tmp/tsc-gui-smoke/node_modules node tests/gui-smoke-hub.cjs
+  ```
+
+  On Windows Command Prompt, set `NODE_PATH` as above and run
+  `node tests\gui-smoke-hub.cjs`. This is a DOM/API smoke test, not a browser
+  render check.
+- Docker checks: `docker compose config` and
+  `docker build -f hub/Dockerfile -t tscmod-hub:0.6.0 .`. These require a
+  working Docker daemon and were **not run here** (Docker is not installed in
+  this environment). Also start the image against a disposable `/data`
+  volume and upload/download a synthetic ZIP. If Docker is unavailable,
+  record the exact command as unverified; never claim a successful build.
 
 ## Library, routes, updates and keys
 
@@ -173,16 +214,294 @@ find your install.
   replacement package and review withdrawn files before applying. No remote
   download or vendor-update reconciliation is performed.
 - **License keys:** Add or import keys under **License keys** and use **Copy**
-  to paste into a vendor installer yourself. For a key/password-protected ZIP
-  or EXE payload, the install analyzer requests the key before reading the
-  package and uses it only for that preview; it is not stored in the plan.
-  Keys in the local database are plaintext; keep it out of shared/synced
-  folders and avoid exposing the clipboard or key files.
+  (or **Copy linked key** in a mod's Details) to paste into a vendor installer
+  yourself. A stored key selected in the install form, or a one-off key typed
+  there, is used to open a password-protected ZIP or EXE payload when the
+  analyzer reads the package; it is not written to the plan. The manager
+  cannot auto-fill a vendor GUI installer's serial field, so paste that key
+  manually. Keys in the local database are plaintext; keep it out of
+  shared/synced folders and avoid exposing the clipboard or key files.
+
+## Central mod hub (Docker on TrueNAS/HexOS)
+
+Version 0.6.0 adds an optional central hub: a separate Python service with
+its **own** SQLite database and package directory. The hub never opens,
+migrates or changes the manager database, and the manager never opens the hub
+database. The hub only lists packages and previews dependency plans in its
+browser UI; uploads and installs go through the local manager.
+
+### Deploy with Docker Compose
+
+The image runs as a non-root user (uid/gid 568 by default), listens on
+container port 8080, and keeps all state under `/data`.
+
+1. On TrueNAS/HexOS, create a **local dataset** for the hub, for example
+   `/mnt/tank/apps/tscmod-hub`. Do not use an SMB or NFS share: SQLite WAL
+   locking is unreliable on network filesystems. Apps datasets normally use
+   uid/gid `568:568`; keep that ownership or set `PUID`/`PGID` to the owner
+   you use.
+2. Put this repository (or the release archive) on the NAS and change into
+   it. `docker-compose.yml` builds from the repository root with
+   `hub/Dockerfile`.
+3. Create the environment file and generate a token:
+
+   ```sh
+   cp hub/.env.example .env
+   openssl rand -hex 32
+   ```
+
+   Paste the output as `TSCMM_HUB_TOKEN` in `.env`. The token must be at least
+   16 characters and contain no spaces or control characters. Treat it as a
+   password; never commit `.env`.
+4. Set `TSCMM_HUB_DATA` to the dataset mount point, for example
+   `TSCMM_HUB_DATA=/mnt/tank/apps/tscmod-hub`, and make it writable by the
+   runtime user:
+
+   ```sh
+   sudo chown -R 568:568 /mnt/tank/apps/tscmod-hub
+   ```
+
+   Adjust the ids if you changed `PUID`/`PGID`. The hub refuses to start when
+   the data directory is not writable (the error is plain and does not print
+   the token).
+5. Start it and check health:
+
+   ```sh
+   docker compose up -d --build
+   docker compose ps
+   docker compose logs -f hub
+   curl http://127.0.0.1:8088/healthz
+   ```
+
+   Open `http://<nas-address>:8088/`. The host port comes from
+   `TSCMM_HUB_PORT` (default 8088); the container itself always listens on
+   8080. `/healthz` returns only `{"ok": true}`.
+
+Compose settings:
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `TSCMM_HUB_TOKEN` | required | Bearer token for every `/api/*` request |
+| `TSCMM_HUB_PORT` | `8088` | Host port published to the container's 8080 |
+| `TSCMM_HUB_DATA` | `./hub-data` | Host directory mounted at `/data` |
+| `TSCMM_HUB_MAX_UPLOAD_MB` | `2048` | Accepted package size cap |
+| `PUID` / `PGID` | `568` / `568` | Runtime uid/gid for container files |
+
+Inside the container Compose sets `TSCMM_HUB_DATA_DIR=/data`,
+`TSCMM_HUB_HOST=0.0.0.0` and `TSCMM_HUB_PORT=8080`; only the host port is
+configurable through the compose variable above.
+
+### Data, backup and restore
+
+The data directory contains `hub.db` (SQLite, WAL mode) and
+`packages/<sha-prefix>/<sha>.<ext>`. Both live on the mounted dataset, so they
+survive image rebuilds.
+
+For a consistent backup, stop the hub first so WAL is checkpointed and no
+upload is in flight:
+
+```sh
+cd /path/to/tsc-modmanager
+docker compose stop hub
+tar czf /path/to/backup/tscmod-hub-$(date +%F).tar.gz \
+  -C /mnt/tank/apps tscmod-hub
+docker compose start hub
+```
+
+Include `hub.db`, any `hub.db-wal`/`hub.db-shm` files and the whole
+`packages/` tree. Do not copy a live database file on its own. To restore,
+stop the container, replace the dataset contents, restore ownership
+(`568:568` by default), and start it again. Keep backup archives until you
+remove them yourself.
+
+### Network, TLS and access limits
+
+- The app serves plain HTTP and does not terminate TLS. The bearer token
+  therefore crosses the network in cleartext on plain HTTP. Run the hub only
+  on a trusted LAN or VPN, or put a TLS-terminating reverse proxy in front
+  (for example Caddy, nginx or Traefik) and publish only the proxy. The proxy
+  must forward `Authorization` and should not log it. No CORS headers are
+  sent; keep the UI and API on the same origin.
+- Every `/api/*` call requires `Authorization: Bearer <token>`; a missing or
+  wrong token gets `401` without echoing the token. `/healthz` is public and
+  returns only `{"ok": true}`. The static UI shell is public but contains no
+  mod data until sign-in. Security headers include `X-Content-Type-Options:
+  nosniff`, a restrictive `Content-Security-Policy` and
+  `Referrer-Policy: no-referrer`.
+- The hub UI keeps the token in this tab's `sessionStorage` and sends it as a
+  header; it is never placed in the URL, DOM text or console. The manager
+  keeps its own copy in the local SQLite database, redacts it from settings
+  responses, and never hands it to the browser.
+- Uploads are streamed to a private temp file, size-capped
+  (`TSCMM_HUB_MAX_UPLOAD_MB`, default 2048 MB), SHA-256 checked, and moved
+  atomically into the package store. The hub never executes packages.
+  Filenames are basenames with an allowlist of `.zip`, `.rwp`, `.rpk`, `.rdp`,
+  `.exe`, `.7z` and `.rar`.
+- There are no accounts, ACLs or per-user permissions. Anyone with the token
+  has the full read/upload API. There is no delete or edit endpoint, and no
+  automatic upload or cloud sync.
+
+### Hub API and web UI
+
+Open `http://<nas>:8088/`, enter the token, and the read-only UI lists mods
+with display name/version, provider, category, size, upload state and
+dependency chips. Selecting a mod shows its detail, raw localised text and a
+**Preview dependency plan** action; missing dependencies and cycles are
+visible. Upload and install are deliberately not possible in the hub UI.
+
+The browser UI is read-only. The HTTP API is not: it exposes the read
+endpoints below plus metadata/package upload for the manager, but no delete or
+edit endpoint. API v1 (all `/api/*` require the bearer token; a numeric id or
+slug identifies a mod):
+
+| Method and path | Behaviour |
+|---|---|
+| `GET /healthz` | Public. `{ok: true}` only. |
+| `GET /api/health` | Auth. `{ok, version, mods, packages}`; no paths. |
+| `GET /api/mods` | List records: id, slug, display name/version, provider, product, category, filename, size, SHA-256, state, resolved dependencies (`slug`, `name`, `missing`), timestamps. |
+| `GET /api/mods/{id}` | One record plus `parsed_name`, `parsed_version`, `localised_raw`, and `upload_url` while reserved. |
+| `POST /api/mods` | JSON metadata: `filename`, `size`, `sha256`, optional `name`, `version`, `provider`, `product`, `category`, `dependencies` (slug list) and `localised`. Returns `201 {id, slug, upload_url}`; duplicate SHA `409`; self-dependency `400`. |
+| `PUT /api/mods/{id}/package` | Raw `application/octet-stream` with the exact reserved `Content-Length`; SHA-256 must match. `400` mismatch, `409` already uploaded, `413` over the cap, `411` missing length. |
+| `GET /api/mods/{id}/package` | Streams the stored package with `Content-Length`, `X-Content-SHA256` and a safe `Content-Disposition`; `404` if absent. |
+| `GET /api/mods/{id}/plan` | `{ok, installable, mods, missing, cycle}`; dependencies first, selected last, deduplicated. |
+
+Example (use a token from your own `.env`):
+
+```sh
+curl -H "Authorization: Bearer $TSCMM_HUB_TOKEN" \
+  http://nas:8088/api/mods
+```
+
+When `localised` is supplied, the hub parses it and uses a non-empty parsed
+name/version over the explicit fields. The list shows the resulting display
+name/version; the detail record keeps the parsed fields and raw text.
+
+### Client Hub tab: connect, upload, plan, install
+
+1. Start the local manager, open **Hub**, enter the hub URL (for example
+   `http://truenas.local:8088`) and the token, then **Save**. **Test
+   connection** reports the hub version. The token is stored in the local
+   manager database; leave the field blank on later saves to keep it, or use
+   **Forget token** to clear it. The page only shows whether a token is
+   stored, never its value.
+2. **Upload a local package**: choose a local file (not a link) with an
+   allowed extension, optionally set name/version/provider/product/category,
+   choose dependency mods from the current remote list, and paste a
+   localisation fragment. The fragment is parsed as you type; its name and
+   version are shown before upload. A non-empty parsed name or version from
+   the fragment overrides the explicit Name/Version fields; the explicit
+   values are used only where the fragment yields nothing. Upload computes
+   SHA-256 locally and sends metadata followed by the package; a duplicate
+   checksum is refused with `409`.
+3. **Upload dependencies first.** Dependencies are explicit hub mod slugs
+   chosen in the upload form, not discovered from package contents. A package
+   may name a dependency that is not on the hub; it can still be uploaded, but
+   its plan reports the dependency as missing and it is not installable until
+   that package (and its own dependencies) is uploaded. Cycles are reported by
+   slug.
+4. Select a remote mod and press **Preview dependency plan**. The plan is
+   ordered dependencies first, selected mod last, deduplicated, with size and
+   an "already installed" mark when a local mod has the same source SHA-256.
+5. **Install with dependencies** checks the plan, downloads every planned
+   package to a private temp directory, verifies each size and SHA-256, then
+   runs the normal installer preview and commit in order. Packages whose
+   SHA-256 already matches an installed mod are skipped. It stops at the first
+   failure; earlier successful installs are not rolled back, and per-mod
+   results stay visible. One hub install runs at a time (`409` while another
+   is in flight). The temp directory is removed afterwards. There is no cloud
+   sync and no automatic upload of local mods.
+
+### Localisation parsing
+
+The upload preview and `POST /api/localisation/parse` use the same pure parser
+(`tscmod/localisation.py`). It accepts a single display string, a mapping
+`{"en": "...", "nl": "..."}`, a list of `{language, text}` records, or a
+pasted `cUserLocalisedString`-style block with `en = "..."` lines, an
+optional header and braces, `#` or `//` comments and quoted values. It never
+raises for empty, non-string or malformed input.
+
+English is preferred: exact `en`, then `en-*` (case-insensitive, first in
+input order), then `english`; if no English value exists, the first non-empty
+language in input order is used and `fallback_used` is true. Whitespace-only
+values are ignored. The result has `raw`, `english`, `language_used`,
+`fallback_used`, `name`, `version`, `version_raw` and `segments`.
+
+Name/version rules:
+
+- a leading bracketed version `[V2.0]`, `[v2.0]`, `[V 2.0]`,
+  `[Version 2.0]` or `[2.0]`, optionally followed by `->`;
+- otherwise a trailing standalone `V2.0`, `v2.0` or `Version 2.0`;
+- `version` is the numeric part (`2.0`); `version_raw` keeps what was written
+  (`V2.0`, `v1.2.3`, `Version 2.0`);
+- `name` is the remaining text with leading/trailing `->` removed; chains are
+  joined with ` -> ` and returned in `segments`; apostrophes are preserved;
+- a bare `2.0`, a year such as `2024`, `Village`, or a `V2` inside a word is
+  not a version. A version-only string returns an empty name.
+
+| Input | name | version |
+|---|---|---|
+| `[V2.0] -> Apeldoorn -> Amersfoort -> Utrecht` | `Apeldoorn -> Amersfoort -> Utrecht` | `2.0` |
+| `'t Hart van Nederland V2.0` | `'t Hart van Nederland` | `2.0` |
+| `[v1.2.3] Foo` | `Foo` | `1.2.3` |
+| `Foo` | `Foo` | `""` |
+| `V2.0` | `""` | `2.0` |
+| `Village Line` | `Village Line` | `""` |
+
+### Stored license keys in the install flow
+
+The **Install package** form has a **Stored license key** select (populated
+from **License keys**) and a separate **One-off key / password** field. Choose
+one: selecting a stored key and typing a one-off value blocks analysis with an
+inline error, and the request sends either `key_id` or `password`, never both.
+If a package needs a key during analysis, the key prompt offers the same
+stored-key list plus **Type a new key/password**; it retries the preview once,
+and a stored key stays selected so commit links the installed mod to that key.
+Cancel sends no request.
+
+The stored value is resolved in the local backend and passed only to the
+installer as its internal password. It is not written to the plan, response,
+warnings, activity log or UI; the only key-related field in the response is
+the numeric `key_id`. A one-off typed key is used for that preview and is not
+saved. **License keys** itself never returns key values; **Copy** there (and
+**Copy linked key** in a mod's Details) puts a key on the clipboard for you to
+paste into a vendor installer.
+
+Two cases:
+
+- **Password-protected archive or extracted payload:** the installer reads it
+  with the stored key (or one-off value) during preview; the committed files
+  come from that preview and no value is displayed. This covers a protected
+  ZIP and an EXE payload unpacked with 7-Zip.
+- **Vendor GUI installer (EXE):** the manager launches the vendor program but
+  cannot auto-fill its serial/password field. Use **License keys → Copy** (or
+  **Copy linked key**) and paste the key into the vendor window yourself.
+  Where the platform supports it, the manager may copy the linked key to the
+  clipboard when it launches the installer; that is only a clipboard
+  convenience, not auto-fill, so paste it manually. Keys in the local database
+  are plaintext; keep the data directory out of shared or synced folders.
+
+The `/api/hub/install` endpoint also accepts `overrides` with `key_id` or
+`password` for the selected mod and resolves a stored key server-side. The
+current **Hub** tab does not send a key override, so a protected hub package
+cannot be installed from that tab yet; the install reports the failure.
+
+### Hub deployment status here
+
+Docker is not installed in this environment, so the image build, Compose
+startup, volume permissions, health check and reboot persistence were **not
+verified here**. A live TrueNAS/HexOS deployment, a reverse proxy/TLS setup, a
+real browser upload of a large package, a real encrypted package with a
+stored key, and a real dependency chain are also unverified. Use a disposable
+dataset, synthetic packages and dummy keys for the first check, and record the
+exact commands and results. A failed or skipped Docker check must be reported
+as unverified, not as a successful build.
 
 ## Safety and limits
 
-- The server only listens on `127.0.0.1`. Use it on the machine that can access
-  RailWorks and the package paths. Do not proxy or forward it to other devices.
+- The local manager server only listens on `127.0.0.1`. Use it on the machine
+  that can access RailWorks and the package paths. Do not proxy or forward the
+  local manager to other devices. The separate hub is the supported shared
+  service; see its network limits above.
 - Analysis does not write into RailWorks. File installs skip conflicts by
   default; approved replacement of an unowned file backs it up first. Files
   owned by another mod are not overwritten. Normal uninstall keeps modified,
@@ -217,6 +536,31 @@ Use a fresh local data directory and a disposable RailWorks tree with `Assets/`
 and `Content/`. Use synthetic packages and dummy keys only. Keep the app and
 its database local even when testing an SMB/NAS path.
 
+- [ ] On TrueNAS/HexOS, create a local dataset (not SMB/NFS), set
+  `TSCMM_HUB_DATA` to it, generate `TSCMM_HUB_TOKEN` with
+  `openssl rand -hex 32`, and run `docker compose up -d --build`. Confirm the
+  container runs as the expected `PUID`/`PGID`, `/healthz` returns
+  `{"ok": true}`, the data directory contains `hub.db` and `packages/`, and
+  the data survives a container restart and a host reboot. Stop the container,
+  back up the dataset, restore it and confirm the mod list is unchanged.
+- [ ] From a Windows manager, save the hub URL/token, test the connection and
+  upload a synthetic dependency package and a synthetic route package with
+  the dependency selected. Confirm the remote list shows the parsed names and
+  versions, the plan puts the dependency first, and **Install with
+  dependencies** installs both; a second run must skip the already-installed
+  dependency. Check that the token and any key value never appear in the UI,
+  page DOM, activity log or error text.
+- [ ] Preview a password-protected synthetic ZIP or EXE payload with a stored
+  key in the install form and again through the key prompt; confirm the stored
+  key opens the package, the preview and commit succeed, and no key value is
+  displayed or logged. For a vendor GUI EXE, confirm the manager cannot fill
+  the vendor's serial field and that **License keys → Copy** supplies it for
+  manual pasting. Confirm choosing both a stored key and a one-off value is
+  blocked before analysis.
+- [ ] Put the hub behind a TLS reverse proxy or VPN, confirm plain HTTP is not
+  exposed beyond the trusted network, and check that proxy access logs do not
+  contain the bearer token. This is a deployment check, not something the hub
+  app configures.
 - [ ] In Command Prompt, set a fresh local data path, e.g.
   `set "TSCMM_DATA=C:\TSCMM-QA\data"`, then run `TSC-ModManager.bat` there.
   Check that the browser opens on loopback and the printed database path is in

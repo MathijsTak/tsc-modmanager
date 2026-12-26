@@ -5,5 +5,7 @@ inspect/
 *.db
 *.sqlite3
 data/
+hub-data/
+.env
 .pytest_cache/
 .DS_Store
