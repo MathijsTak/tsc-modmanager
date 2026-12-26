@@ -19,9 +19,11 @@ ROOT = Path(__file__).resolve().parent.parent
 VERSION = "0.7.0"
 HUB_IMAGE = "ghcr.io/mathijstak/tscmod-hub"
 
+# Only customer-facing documentation ships; team and sprint records stay in the checkout.
+PUBLIC_DOCS = ("README.md", "hub/README.md")
+
 # Required entries: every one must exist before a build is attempted.
-REQUIRED = ["app.py", "TSC-ModManager.bat", "README.md", "TEAM.md", ".dockerignore", "docker-compose.yml"]
-REQUIRED += ["agents/AGILE-RULES.md", "agents/team-manifest.json", "agents/validate_team.py"]
+REQUIRED = ["app.py", "TSC-ModManager.bat", ".dockerignore", "docker-compose.yml", *PUBLIC_DOCS]
 REQUIRED += ["hub/Dockerfile", "hub/.env.example"]
 REQUIRED += [p.relative_to(ROOT).as_posix() for p in sorted((ROOT / "hub").glob("*.py"))]
 REQUIRED += [f"hub/static/{n}" for n in ("index.html", "app.js", "style.css")]
@@ -30,16 +32,15 @@ REQUIRED += [f"web/{n}" for n in ("index.html", "app.js", "style.css")]
 REQUIRED += [p.relative_to(ROOT).as_posix() for p in sorted((ROOT / "tests").glob("*.py"))]
 REQUIRED += ["tests/gui-smoke.cjs"]
 REQUIRED += [p.relative_to(ROOT).as_posix() for p in sorted((ROOT / "tests" / "fixtures").glob("**/*")) if p.is_file()]
-REQUIRED += [p.relative_to(ROOT).as_posix() for p in sorted((ROOT / "agile").glob("*.md"))]
 REQUIRED += ["tools/make_release.py"]
 
 # Optional entries: included when present, never a reason to fail a build/check.
-OPTIONAL = ["hub/README.md", "tests/gui-smoke-hub.cjs"]
+OPTIONAL = ["tests/gui-smoke-hub.cjs"]
 
 INCLUDE = REQUIRED + [rel for rel in OPTIONAL if (ROOT / rel).is_file()]
 
 FORBIDDEN_SUFFIXES = {".db", ".sqlite", ".sqlite3", ".pyc", ".pyo", ".zip", ".7z", ".rar", ".exe", ".dll", ".env", ".pem", ".key"}
-FORBIDDEN_PARTS = {".git", "__pycache__", "hub-data", "packages", "inspect", "dist"}
+FORBIDDEN_PARTS = {".git", "__pycache__", "hub-data", "packages", "inspect", "dist", "agile"}
 
 
 def sha(data: bytes) -> str:
@@ -51,10 +52,12 @@ def audit(rel: str) -> None:
     path = Path(rel)
     if path.suffix.casefold() in FORBIDDEN_SUFFIXES:
         raise SystemExit(f"forbidden release file type: {rel}")
-    if any(part in FORBIDDEN_PARTS for part in path.parts):
+    if any(part.casefold() in FORBIDDEN_PARTS for part in path.parts):
         raise SystemExit(f"forbidden release path: {rel}")
-    if path.is_absolute() or ".." in path.parts:
+    if path.is_absolute() or ".." in path.parts or "\\" in rel:
         raise SystemExit(f"unsafe release path: {rel}")
+    if path.suffix.casefold() == ".md" and rel not in PUBLIC_DOCS:
+        raise SystemExit(f"unapproved release documentation: {rel}")
     if any((ROOT / parent).is_symlink() for parent in (path, *path.parents)):
         raise SystemExit(f"symbolic link in release path: {rel}")
     # hub/.env.example is the only permitted dot-env file; it holds placeholders only.
