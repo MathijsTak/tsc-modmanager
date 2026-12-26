@@ -696,10 +696,10 @@ class RegistryApiTests(unittest.TestCase):
         self.assertNotIn("Install_Path", text)
         self.assertNotIn(DUMMY_KEY, text)
 
-    def test_health_reports_version_0_6_0(self):
+    def test_health_reports_version_0_7_0(self):
         _code, _text, health = self.request("GET", "/api/health", status=200)
         self.assertTrue(health["ok"])
-        self.assertEqual(health["version"], "0.6.0")
+        self.assertEqual(health["version"], "0.7.0")
         self.assertEqual(health["db"], str(self.db))
 
 
@@ -734,9 +734,9 @@ class SettingsCardContractTests(unittest.TestCase):
 
 
 class VersionTests(unittest.TestCase):
-    def test_package_and_server_versions_are_0_6_0(self):
-        self.assertEqual(tscmod.__version__, "0.6.0")
-        self.assertEqual(APP_VERSION, "0.6.0")
+    def test_package_and_server_versions_are_0_7_0(self):
+        self.assertEqual(tscmod.__version__, "0.7.0")
+        self.assertEqual(APP_VERSION, "0.7.0")
 
 
 if __name__ == "__main__":

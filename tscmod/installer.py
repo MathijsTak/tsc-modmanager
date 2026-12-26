@@ -30,17 +30,19 @@ from .containers import (
     CONTAINER_EXTS,
     DOC_EXTS,
     TEXT_DOC_EXTS,
+    ArchivePreviewError,
     Entry,
     collect_docs,
     detect_strip_prefix,
     extract_exe_with_7z,
+    extract_rar_to,
     extract_zip_to,
-    extract_7z_generic,
     folder_entries,
     has_payload_tree,
     find_nested_containers,
     license_hints,
     pick_readme,
+    remove_staging_tree,
     suggest_metadata,
     sniff,
     strip_prefix,
@@ -68,8 +70,11 @@ def _staging_token_dir(token: str) -> Path:
 
 def _source_kind(source: str) -> str:
     kind = sniff(source)
+    suffix = Path(source).suffix.casefold()
+    if suffix == ".rar" and kind not in {"dir", "missing"}:
+        # A damaged or unsupported RAR should still receive RAR diagnostics.
+        return "rar"
     if kind == "unknown":
-        suffix = Path(source).suffix.casefold()
         if suffix in CONTAINER_EXTS:
             return "unknown-container"
     return kind
@@ -77,19 +82,26 @@ def _source_kind(source: str) -> str:
 
 def analyze(store, source: str, *, overrides: dict | None = None) -> dict:
     """Inspect a package and return an install plan (stored on disk)."""
-    overrides = overrides or {}
     source_path = Path(source).expanduser()
     if is_link(source_path):
         raise ValueError("Choose a direct package or directory, not a link.")
     source = str(source_path.resolve())
-    original_source = source
-    outer_entries = []
     if not Path(source).exists():
         raise FileNotFoundError(f"Source not found: {source}")
 
     token = uuid.uuid4().hex
     token_dir = _staging_token_dir(token)
-    token_dir.mkdir(parents=True, exist_ok=True)
+    token_dir.mkdir(mode=0o700)
+    try:
+        return _build_preview(store, source, token, token_dir, overrides or {})
+    except BaseException:
+        remove_staging_tree(token_dir)
+        raise
+
+
+def _build_preview(store, source: str, token: str, token_dir: Path, overrides: dict) -> dict:
+    original_source = source
+    outer_entries = []
     extract_dir = token_dir / "root"
     warnings: list[str] = []
 
@@ -100,6 +112,11 @@ def analyze(store, source: str, *, overrides: dict | None = None) -> dict:
     if kind == "dir":
         entries = folder_entries(Path(source))
         effective_kind = "folder"
+    elif kind == "rar":
+        result = extract_rar_to(Path(source), extract_dir, config.find_sevenzip(store, for_rar=True), password=package_key)
+        if result.error_reason is not None:
+            raise ArchivePreviewError(result.error_reason)
+        entries, source_sha, effective_kind = result.entries, result.archive_sha256, "rar"
     else:
         source_sha = sha256_file(source)
         if kind == "zip":
@@ -108,7 +125,6 @@ def analyze(store, source: str, *, overrides: dict | None = None) -> dict:
             warnings.extend(result.warnings)
             effective_kind = Path(source).suffix.casefold().lstrip(".") or "zip"
             if result.error:
-                shutil.rmtree(token_dir, ignore_errors=True)
                 raise ValueError(result.error)
         elif kind == "exe" and Path(source).suffix.casefold() == ".exe":
             entries = []
@@ -119,7 +135,6 @@ def analyze(store, source: str, *, overrides: dict | None = None) -> dict:
                 warnings.extend(result.warnings)
                 if result.error:
                     if "password" in result.error.casefold() or "encrypted" in result.error.casefold():
-                        shutil.rmtree(token_dir, ignore_errors=True)
                         raise ValueError(result.error)
                     warnings.append(result.error)
                 elif result.entries and has_payload_tree(result.entries):
@@ -136,7 +151,6 @@ def analyze(store, source: str, *, overrides: dict | None = None) -> dict:
             else:
                 warnings.append("7-Zip is not configured, so the EXE can only be launched in run-and-capture mode. Set 7-Zip in Settings to scan the installer contents.")
         else:
-            shutil.rmtree(token_dir, ignore_errors=True)
             raise ValueError("Format not verified. Extract it using the vendor’s instructions, then choose the extracted folder. For a native RWP, use RailWorks Utilities if direct preview fails.")
 
     nested_depth = 0
@@ -152,21 +166,24 @@ def analyze(store, source: str, *, overrides: dict | None = None) -> dict:
         outer_entries.extend(e for e in entries if Path(e.rel).suffix.casefold() in DOC_EXTS)
         nested_depth += 1
         nested_dir = token_dir / f"nested{nested_depth}"
-        child_kind = sniff(child.src)
+        child_kind = _source_kind(child.src)
         if child_kind == "zip":
             result = extract_zip_to(Path(child.src), nested_dir, encoding=overrides.get("zip_encoding") or None, password=package_key)
             if result.error:
-                shutil.rmtree(token_dir, ignore_errors=True)
                 raise ValueError(result.error)
             entries = result.entries
             effective_kind = Path(child.rel).suffix.casefold().lstrip(".")
+        elif child_kind == "rar":
+            result = extract_rar_to(Path(child.src), nested_dir, config.find_sevenzip(store, for_rar=True), password=package_key)
+            if result.error_reason is not None:
+                raise ArchivePreviewError(result.error_reason)
+            entries, effective_kind = result.entries, "rar"
         elif child_kind == "exe" and Path(child.rel).suffix.casefold() == ".exe":
             sevenzip = config.find_sevenzip(store)
             if sevenzip:
                 result = extract_exe_with_7z(Path(child.src), nested_dir, sevenzip, password=package_key)
                 if result.error:
                     if "password" in result.error.casefold() or "encrypted" in result.error.casefold():
-                        shutil.rmtree(token_dir, ignore_errors=True)
                         raise ValueError(result.error)
                     warnings.append(result.error)
                 if result.entries and has_payload_tree(result.entries):
@@ -178,7 +195,6 @@ def analyze(store, source: str, *, overrides: dict | None = None) -> dict:
             effective_kind, entries = "exe", []
             break
         else:
-            shutil.rmtree(token_dir, ignore_errors=True)
             raise ValueError("Nested package format not verified; extract it separately using the vendor instructions.")
 
     needs_run = effective_kind == "exe" and not entries
@@ -329,7 +345,7 @@ def load_plan(token: str) -> dict:
 
 
 def discard_plan(token: str) -> None:
-    shutil.rmtree(_staging_token_dir(token), ignore_errors=True)
+    remove_staging_tree(_staging_token_dir(token))
 
 
 def _owner_map(store) -> dict[str, dict]:

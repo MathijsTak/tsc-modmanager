@@ -9,7 +9,7 @@ Coverage:
     running scan job (409), archive layout/collision/absent items, keep_* matrix
   * rollback when archiving fails partway
   * new database fresh_start=1, checklist live transitions, sentinel game file
-  * /api/health version 0.6.0
+  * /api/health release version
 """
 from __future__ import annotations
 
@@ -287,7 +287,7 @@ class RealLauncherQATests(unittest.TestCase):
 
         self.assertEqual(health_status, 200, f"stdout={stdout}\nstderr={stderr}")
         health = json.loads(health_text)
-        self.assertEqual(health["version"], "0.6.0")
+        self.assertEqual(health["version"], "0.7.0")
         self.assertEqual(state_status, 200, state_text)
         state = json.loads(state_text)
         self.assertIs(state["fresh_start"], True)
@@ -1064,7 +1064,7 @@ class ResetFreshStateQATests(ResetCase):
 
         _code, _text, health = self.request_raw("GET", "/api/health", status=200)
         self.assertIs(health["ok"], True)
-        self.assertEqual(health["version"], "0.6.0")
+        self.assertEqual(health["version"], "0.7.0")
         self.assertEqual(health["db"], str(self.db))
         self.assertEqual(self.tree_snapshot(self.game), self.game_before)
 
@@ -1323,15 +1323,15 @@ class ChecklistQATests(ChecklistCase):
                 self.set_setting("fresh_start", value)
                 self.assertIs(self.state()["fresh_start"], expected)
 
-    def test_health_version_is_0_6_0(self):
-        self.assertEqual(APP_VERSION, "0.6.0")
-        self.assertEqual(tscmod.__version__, "0.6.0")
+    def test_health_version_is_0_7_0(self):
+        self.assertEqual(APP_VERSION, "0.7.0")
+        self.assertEqual(tscmod.__version__, "0.7.0")
         _code, _text, health = self.request_raw("GET", "/api/health", status=200)
         self.assertIs(health["ok"], True)
-        self.assertEqual(health["version"], "0.6.0")
+        self.assertEqual(health["version"], "0.7.0")
         self.assertEqual(health["db"], str(self.db))
         state = self.state()
-        self.assertEqual(state["config"]["resolved"]["app_version"], "0.6.0")
+        self.assertEqual(state["config"]["resolved"]["app_version"], "0.7.0")
 
 
 if __name__ == "__main__":

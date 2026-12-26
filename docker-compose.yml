@@ -1,9 +1,6 @@
 services:
   hub:
-    build:
-      context: .
-      dockerfile: hub/Dockerfile
-    image: tscmod-hub:0.6.0
+    image: ghcr.io/mathijstak/tscmod-hub:0.7.0
     container_name: tscmod-hub
     user: "${PUID:-568}:${PGID:-568}"
     environment:

@@ -84,6 +84,12 @@ main { flex: 1; min-width: 0; padding: 22px 28px 48px; }
 }
 .card-head { display: flex; justify-content: space-between; align-items: center; gap: 10px; margin-bottom: 12px; }
 .card-head h2 { margin: 0; font-size: 15px; font-weight: 650; }
+.install-queue-list { max-height: 15rem; overflow: auto; padding-inline-start: 2rem; }
+.install-queue-list li { padding: 4px 6px; overflow-wrap: anywhere; }
+.install-queue-list li[aria-current="step"] { border-inline-start: 3px solid var(--accent); font-weight: 650; }
+.install-queue-list .queue-item-result { padding-inline-start: .5rem; }
+#install-queue-title:focus, #install-preview-title:focus, .install-queue-list li:focus, .diagnostics-log:focus { outline: 2px solid var(--accent); outline-offset: 3px; }
+.diagnostics-log { max-height: 22rem; overflow: auto; }
 .stat-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(168px, 1fr)); gap: 12px; margin-bottom: 16px; }
 .stat {
   background: var(--panel); border: 1px solid var(--border);
@@ -285,6 +291,12 @@ code { background: #1b2230; border: 1px solid var(--border); border-radius: 4px;
 /* ---------- hub tab (S6-03) ---------- */
 .hub-conn-grid { display: grid; grid-template-columns: 1.4fr 1fr; gap: 0 12px; }
 .hub-form-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 0 12px; }
+.hub-options { margin-top: 12px; }
+.hub-options > summary { cursor: pointer; color: var(--accent); width: fit-content; }
+.hub-options[open] > summary { margin-bottom: 10px; }
+.hub-review-files { max-height: 14rem; overflow: auto; overflow-wrap: anywhere; }
+#hub-destination { overflow-wrap: anywhere; }
+#hub-tracked-title:focus, #hub-tracked-status:focus, .hub-review-files:focus { outline: 2px solid var(--accent); outline-offset: 3px; }
 @media (max-width: 900px) { .hub-conn-grid, .hub-form-grid { grid-template-columns: 1fr; } }
 #hub-mod-detail h3 { font-size: 13px; color: var(--muted); text-transform: uppercase; letter-spacing: .5px; margin: 18px 0 8px; }
 .chip-row { display: flex; flex-wrap: wrap; gap: 6px; margin: 6px 0; }

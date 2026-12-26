@@ -1,27 +1,240 @@
-name: Publish hub image
+name: Check Hub and ZIP; publish tagged Hub image
 
 on:
+  pull_request:
+  workflow_dispatch:
   push:
     tags:
       - "v*"
-  workflow_dispatch:
-    inputs:
-      tag:
-        description: "Image tag to publish (default: latest)"
-        required: false
-        default: "latest"
 
 permissions:
   contents: read
-  packages: write
+
+env:
+  HUB_IMAGE: ghcr.io/mathijstak/tscmod-hub
 
 jobs:
-  publish:
+  candidate:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      version: ${{ steps.source.outputs.version }}
+      commit: ${{ steps.source.outputs.commit }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
 
-      - uses: docker/setup-buildx-action@v3
+      - name: Check revision and build matching ZIP
+        id: source
+        shell: bash
+        run: |
+          commit=$(git rev-parse HEAD)
+          test "$commit" = "$(git rev-parse "$GITHUB_SHA^{commit}")"
+          source_dir="$RUNNER_TEMP/release-source"
+          bundle="$RUNNER_TEMP/release-bundle"
+          mkdir -p "$source_dir" "$bundle"
+          git archive "$commit" | tar -x -C "$source_dir"
+          cd "$source_dir"
+
+          metadata=$(python3 tools/make_release.py --check)
+          version=$(jq -er '.version' <<< "$metadata")
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            test "$GITHUB_REF_TYPE" = tag
+            test "$GITHUB_REF" = "refs/tags/v$version"
+            test "$commit" = "$(git -C "$GITHUB_WORKSPACE" rev-parse "$GITHUB_REF^{commit}")"
+          fi
+          python3 tools/make_release.py --expected-version "$version" --git-commit "$commit" --output-dir "$bundle"
+          test -f "$bundle/TSC-ModManager-$version.zip"
+          printf 'version=%s\ncommit=%s\n' "$version" "$commit" >> "$GITHUB_OUTPUT"
+
+      - name: Build candidate Hub image
+        shell: bash
+        env:
+          VERSION: ${{ steps.source.outputs.version }}
+          COMMIT: ${{ steps.source.outputs.commit }}
+        run: |
+          cd "$RUNNER_TEMP/release-source"
+          context="$RUNNER_TEMP/hub-context"
+          files=(hub/Dockerfile hub/__init__.py hub/server.py hub/store.py
+                 hub/static/index.html hub/static/app.js hub/static/style.css
+                 tscmod/__init__.py tscmod/localisation.py)
+          mkdir "$context"
+          for file in "${files[@]}"; do
+            test -f "$file" && test ! -L "$file" || exit 1
+            install -D -m 0644 "$file" "$context/$file"
+          done
+          docker build --pull -f "$RUNNER_TEMP/release-source/hub/Dockerfile" \
+            --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            --label "org.opencontainers.image.version=$VERSION" \
+            --label "org.opencontainers.image.revision=$COMMIT" \
+            -t "$HUB_IMAGE:$VERSION" "$context"
+
+      - name: Smoke test Hub image and disposable data volume
+        shell: bash
+        env:
+          VERSION: ${{ steps.source.outputs.version }}
+        run: |
+          python3 - <<'PY'
+          import hashlib
+          import http.client
+          import io
+          import json
+          import os
+          from pathlib import Path
+          import secrets
+          import subprocess
+          import time
+          import zipfile
+
+          def docker(*args):
+              return subprocess.check_output(["docker", *args], text=True).strip()
+
+          def require(condition, message):
+              if not condition:
+                  raise SystemExit(message)
+
+          version = os.environ["VERSION"]
+          image = f"{os.environ['HUB_IMAGE']}:{version}"
+          copied = docker("run", "--rm", "--entrypoint", "python", image, "-c",
+                          "import json; from pathlib import Path; root = Path('/app'); "
+                          "print(json.dumps(sorted(p.relative_to(root).as_posix() for p in root.rglob('*') if p.is_file())))")
+          context = Path(os.environ["RUNNER_TEMP"]) / "hub-context"
+          # COPY hub/ also places the staged hub/Dockerfile under /app.
+          expected = sorted(p.relative_to(context).as_posix() for p in context.rglob("*") if p.is_file())
+          require(json.loads(copied) == expected, "Application image files differ from the allowlisted context")
+          token = secrets.token_hex(32)
+          os.environ["TSCMM_HUB_TOKEN"] = token
+          volume = docker("volume", "create")
+          container = None
+
+          def request(method, path, status, *, auth=True, body=None, content_type=None):
+              endpoint = docker("port", container, "8080/tcp")
+              port = int(endpoint.rsplit(":", 1)[1])
+              headers = {"Authorization": f"Bearer {token}"} if auth else {}
+              if content_type:
+                  headers["Content-Type"] = content_type
+              connection = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+              try:
+                  connection.request(method, path, body=body, headers=headers)
+                  response = connection.getresponse()
+                  require(response.status == status, f"{method} {path}: expected {status}, got {response.status}")
+                  return response.read()
+              finally:
+                  connection.close()
+
+          def health():
+              for _ in range(45):
+                  state = docker("inspect", "--format", "{{.State.Status}} {{.State.Health.Status}}", container)
+                  if state == "running healthy":
+                      break
+                  require(state.startswith("running "), f"Hub container is not running: {state}")
+                  time.sleep(1)
+              else:
+                  raise SystemExit("Hub Docker health check did not become healthy")
+              require(json.loads(request("GET", "/healthz", 200, auth=False)) == {"ok": True},
+                      "Public health response is not minimal")
+              request("GET", "/api/health", 401, auth=False)
+              data = json.loads(request("GET", "/api/health", 200))
+              require(data.get("ok") is True and data.get("version") == version,
+                      "Protected health version disagrees with release")
+              return data
+
+          try:
+              container = docker(
+                  "run", "--detach", "--publish", "127.0.0.1::8080",
+                  "--mount", f"type=volume,source={volume},target=/data",
+                  "--env", "TSCMM_HUB_TOKEN", "--security-opt", "no-new-privileges:true",
+                  "--health-interval", "1s", "--health-start-period", "0s", image,
+              )
+              require(docker("exec", container, "python", "-c", "import os; print(os.getuid(), os.getgid())") == "568 568",
+                      "Hub is not running with the expected non-root UID/GID")
+              before = health()
+              require(before["mods"] == before["packages"] == 0, "Smoke volume is not empty")
+
+              sample = io.BytesIO()
+              with zipfile.ZipFile(sample, "w") as archive:
+                  archive.writestr("Assets/Smoke/Synthetic.txt", "synthetic Hub release smoke fixture\n")
+              payload = sample.getvalue()
+              name = "Synthetic Hub Smoke"
+              checksum = hashlib.sha256(payload).hexdigest()
+              reservation = json.loads(request("POST", "/api/mods", 201, body=json.dumps({
+                  "name": name, "filename": "smoke.zip", "size": len(payload), "sha256": checksum,
+              }).encode(), content_type="application/json"))
+              mod_id = reservation["id"]
+              path = f"/api/mods/{mod_id}/package"
+              require(reservation.get("upload_url") == path, "Unexpected package upload path")
+              result = json.loads(request("PUT", path, 200, body=payload, content_type="application/octet-stream"))
+              require(result["mod"]["state"] == "ready", "Synthetic package did not become ready")
+
+              docker("restart", "--time", "5", container)
+              after = health()
+              require(after["mods"] == after["packages"] == 1, "Persisted Hub counts did not match")
+              mods = json.loads(request("GET", "/api/mods", 200))["mods"]
+              require(len(mods) == 1 and mods[0]["id"] == mod_id and mods[0]["name"] == name
+                      and mods[0]["state"] == "ready" and mods[0]["sha256"] == checksum,
+                      "Synthetic metadata did not survive restart")
+              require(request("GET", path, 200) == payload, "Synthetic package bytes did not survive restart")
+              print(f"Hub {version}: Docker health, non-root upload, public/authenticated health and restart persistence passed")
+          finally:
+              try:
+                  if container:
+                      docker("rm", "--force", container)
+              finally:
+                  docker("volume", "rm", volume)
+          PY
+
+      - name: Record ZIP evidence
+        shell: bash
+        run: |
+          jq -r '"ZIP: `\(.archive)` | commit: `\(.git_commit)` | build ID: `\(.build_id)` | SHA-256: `\(.archive_sha256)`"' \
+            "$RUNNER_TEMP/release-bundle/RELEASE.json" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Save the tested image for the tag publish job
+        if: github.event_name == 'push' && github.ref_type == 'tag'
+        shell: bash
+        env:
+          VERSION: ${{ steps.source.outputs.version }}
+        run: docker image save --output "$RUNNER_TEMP/release-bundle/hub-image.tar" "$HUB_IMAGE:$VERSION"
+
+      - name: Stage matched release inputs
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ steps.source.outputs.version }}-${{ steps.source.outputs.commit }}
+          path: ${{ runner.temp }}/release-bundle/
+          if-no-files-found: error
+
+  publish:
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: candidate
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      packages: write
+    env:
+      VERSION: ${{ needs.candidate.outputs.version }}
+      COMMIT: ${{ needs.candidate.outputs.commit }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-${{ needs.candidate.outputs.version }}-${{ needs.candidate.outputs.commit }}
+          path: ${{ runner.temp }}/release-bundle/
+
+      - name: Verify ZIP and tested image agree before registry login
+        shell: bash
+        run: |
+          cd "$RUNNER_TEMP/release-bundle"
+          test "$GITHUB_REF" = "refs/tags/v$VERSION"
+          zip="TSC-ModManager-$VERSION.zip"
+          jq -e --arg version "$VERSION" --arg commit "$COMMIT" --arg zip "$zip" \
+            '.version == $version and .git_commit == $commit and .archive == $zip' RELEASE.json > /dev/null
+          test "$(sha256sum "$zip" | cut -d ' ' -f 1)" = "$(jq -er '.archive_sha256' RELEASE.json)"
+          docker image load --input hub-image.tar
+          test "$(docker image inspect --format '{{ index .Config.Labels "org.opencontainers.image.version" }}' "$HUB_IMAGE:$VERSION")" = "$VERSION"
+          test "$(docker image inspect --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}' "$HUB_IMAGE:$VERSION")" = "$COMMIT"
 
       - uses: docker/login-action@v3
         with:
@@ -29,21 +242,10 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - uses: docker/metadata-action@v5
-        id: meta
-        with:
-          images: ghcr.io/mathijstak/tscmod-hub
-          tags: |
-            type=raw,value=${{ inputs.tag || 'latest' }}
-            type=ref,event=tag
-            type=semver,pattern={{version}}
-
-      - uses: docker/build-push-action@v6
-        with:
-          context: .
-          file: hub/Dockerfile
-          push: true
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+      - name: Push exact tested semantic image tag and record digest
+        shell: bash
+        run: |
+          docker push "$HUB_IMAGE:$VERSION" | tee "$RUNNER_TEMP/hub-push.txt"
+          digest=$(sed -nE 's/.*digest: (sha256:[0-9a-f]{64}).*/\1/p' "$RUNNER_TEMP/hub-push.txt")
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          printf 'Hub image: `%s:%s@%s` | commit: `%s`\n' "$HUB_IMAGE" "$VERSION" "$digest" "$COMMIT" >> "$GITHUB_STEP_SUMMARY"

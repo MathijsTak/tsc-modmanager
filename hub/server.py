@@ -22,6 +22,7 @@ import logging
 import mimetypes
 import os
 import sys
+import time
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -35,6 +36,8 @@ STATIC_DIR = Path(__file__).resolve().parent / "static"
 MAX_JSON_BYTES = 1024 * 1024
 STREAM_CHUNK = 1024 * 1024
 MAX_PATH_LENGTH = 4096
+RESERVATION_SWEEP_SECONDS = 60 * 60
+UPLOAD_IDLE_TIMEOUT_SECONDS = 5 * 60
 
 CONTENT_SECURITY_POLICY = (
     "default-src 'self'; "
@@ -119,6 +122,17 @@ class HubServer(ThreadingHTTPServer):
         self.version = HUB_VERSION
         self._closed = False
         super().__init__(server_address, HubHandler)
+        self._next_reservation_sweep = time.monotonic() + RESERVATION_SWEEP_SECONDS
+
+    def service_actions(self) -> None:
+        """Sweep hourly from the server loop, including when no requests arrive."""
+        now = time.monotonic()
+        if now >= self._next_reservation_sweep:
+            self._next_reservation_sweep = now + RESERVATION_SWEEP_SECONDS
+            try:
+                self.store.expire_stale_reservations()
+            except Exception as exc:
+                LOGGER.error("reservation cleanup failed: %s", type(exc).__name__)
 
     def server_close(self) -> None:
         try:
@@ -467,10 +481,18 @@ class HubHandler(BaseHTTPRequestHandler):
         )
 
     def _handle_upload_package(self, ref: str) -> None:
-        record = self.server.store.get_package_record(ref)
-        if record["state"] != "reserved":
-            raise ApiError("Package has already been uploaded", 409)
+        with self.server.store.package_upload(ref) as record:
+            previous_timeout = self.connection.gettimeout()
+            try:
+                # A client that stops sending without disconnecting cannot pin
+                # its reservation indefinitely.
+                self.connection.settimeout(UPLOAD_IDLE_TIMEOUT_SECONDS)
+                final = self._receive_upload_package(record)
+            finally:
+                self.connection.settimeout(previous_timeout)
+        self._send_json({"ok": True, "mod": final}, 200)
 
+    def _receive_upload_package(self, record) -> dict:
         header = self.headers.get("Content-Length")
         if header is None:
             raise ApiError("Content-Length required", 411, close=True)
@@ -494,7 +516,10 @@ class HubHandler(BaseHTTPRequestHandler):
                 with os.fdopen(fd, "wb") as out:
                     fd = -1
                     while remaining > 0:
-                        chunk = self.rfile.read(min(STREAM_CHUNK, remaining))
+                        try:
+                            chunk = self.rfile.read(min(STREAM_CHUNK, remaining))
+                        except TimeoutError as exc:
+                            raise ApiError("Upload timed out", 408, close=True) from exc
                         if not chunk:
                             raise ApiError("Incomplete request body", 400, close=True)
                         remaining -= len(chunk)
@@ -519,7 +544,7 @@ class HubHandler(BaseHTTPRequestHandler):
 
             final = self.server.store.finalize_package(record["id"], temp_path, length, digest)
             moved = True
-            self._send_json({"ok": True, "mod": final}, 200)
+            return final
         finally:
             if fd != -1:
                 try:

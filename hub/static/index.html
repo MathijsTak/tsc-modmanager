@@ -14,7 +14,7 @@
     <div class="brand-mark" aria-hidden="true">TSC</div>
     <div class="brand-text">
       <h1>TSC Mod Hub</h1>
-      <p class="muted small">Central package library for Train Simulator Classic · read-only</p>
+      <p class="muted small">Read-only mod library for Train Simulator Classic</p>
     </div>
   </div>
   <div class="head-actions">
@@ -28,7 +28,7 @@
 
   <section id="signin-view" class="card signin-card" aria-labelledby="signin-title">
     <h2 id="signin-title">Sign in to this hub</h2>
-    <p class="muted">This hub lists mods and previews dependency plans. It is read-only: uploads and installs happen in the TSC Mod Manager client.</p>
+    <p class="muted">Sign in to browse mods and preview dependency plans. To publish or install, use the Windows manager → Hub.</p>
     <form id="signin-form" novalidate>
       <label class="field" for="token-input">
         <span>Hub token</span>
@@ -43,39 +43,43 @@
     </form>
   </section>
 
-  <section id="app-view" hidden aria-label="Hub mods">
+  <section id="app-view" hidden aria-labelledby="mods-heading">
     <div class="card">
       <div class="card-head">
-        <h2 id="mods-heading" tabindex="-1">Mods on this hub</h2>
+        <h2 id="mods-heading" tabindex="-1">Read-only library</h2>
         <span id="mod-count" class="muted small"></span>
       </div>
+      <p id="library-help" class="library-help muted">Browse mods and preview dependency plans here. To publish or install, use the <strong>Windows manager → Hub</strong>.</p>
       <div class="toolbar">
         <label class="sr-only" for="mods-search">Search mods</label>
         <input id="mods-search" type="search" placeholder="Search mods by name, slug, provider or category…" autocomplete="off" spellcheck="false">
+        <label class="library-filter" for="show-incomplete">
+          <input id="show-incomplete" type="checkbox">
+          Include mods not yet uploaded
+        </label>
         <button type="button" id="refresh-btn" class="btn">Refresh</button>
       </div>
       <div id="list-status" class="banner banner-info" role="status"></div>
       <div id="mods-empty" class="empty" hidden></div>
       <div id="mods-table-wrap" class="table-wrap" role="region" aria-label="Hub mods, scroll horizontally for more columns" tabindex="0" hidden>
         <table class="data">
-          <caption class="sr-only">Mods stored on this hub with parsed names, versions, upload state and dependencies</caption>
+          <caption class="sr-only">Mods on this hub with their versions, package status and dependencies</caption>
           <thead>
             <tr>
               <th scope="col">Mod</th>
               <th scope="col">Provider</th>
               <th scope="col">Category</th>
               <th scope="col" class="num">Size</th>
-              <th scope="col">Upload state</th>
+              <th scope="col">Package status</th>
               <th scope="col">Dependencies</th>
             </tr>
           </thead>
           <tbody id="mods-body"></tbody>
         </table>
       </div>
-      <p class="muted small">This page is read-only. Upload packages and install mods from the TSC Mod Manager client.</p>
     </div>
 
-    <p id="empty-detail-hint" class="muted">Select a mod in the table to see its detail and preview its dependency plan.</p>
+    <p id="empty-detail-hint" class="muted" hidden>Select a mod to view its details and preview its dependency plan.</p>
 
     <div id="detail-card" class="card" hidden aria-labelledby="detail-title">
       <div class="card-head">

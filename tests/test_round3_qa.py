@@ -363,7 +363,8 @@ class UiDomAssertionTests(unittest.TestCase):
         self.assertIsNotNone(input_match)
         self.assertIn('type="password"', input_match.group(0))
         self.assertIn('autocomplete="off"', input_match.group(0))
-        self.assertIn("password:val('install-password')", self.js)
+        self.assertIn("typed=val('install-password')", self.js)
+        self.assertIn("{password:typed}", self.js)
         self.assertRegex(self.js, r"/key\|password\|encrypt/i\.test\(e\.message\)")
         self.assertIn("askKey(e.message)", self.js)
         self.assertIn(

@@ -383,7 +383,7 @@ class HubServerQATests(unittest.TestCase):
         self.assertIn("error", duplicate)
 
         health, _ = self.json_request("GET", "/api/health")
-        self.assertEqual(health["version"], "0.6.0")
+        self.assertEqual(health["version"], "0.7.0")
         self.assertEqual((health["mods"], health["packages"]), (1, 1))
         self.assertNotIn(str(self.data_dir), json.dumps(health))
 
@@ -785,7 +785,7 @@ class HubProxyAndUploadQATests(LocalApiQACase):
         self.configure_hub().get("ok")
         health = self.local("POST", "/api/hub/test")
         self.assertIs(health["ok"], True)
-        self.assertEqual(health["version"], "0.6.0")
+        self.assertEqual(health["version"], "0.7.0")
 
         self.local("POST", "/api/settings", {"hub_token": WRONG_TOKEN})
         body, output = self.local_quiet("POST", "/api/hub/test", status=401)
@@ -1209,13 +1209,13 @@ class StoredKeyPreviewQATests(unittest.TestCase):
 
 
 class VersionQATests(unittest.TestCase):
-    def test_all_version_surfaces_are_0_6_0(self):
-        self.assertEqual(APP_VERSION, "0.6.0")
-        self.assertEqual(tscmod.__version__, "0.6.0")
-        self.assertEqual(HUB_VERSION, "0.6.0")
-        self.assertEqual(hub.HUB_VERSION, "0.6.0")
+    def test_all_version_surfaces_are_0_7_0(self):
+        self.assertEqual(APP_VERSION, "0.7.0")
+        self.assertEqual(tscmod.__version__, "0.7.0")
+        self.assertEqual(HUB_VERSION, "0.7.0")
+        self.assertEqual(hub.HUB_VERSION, "0.7.0")
         source = (REPO_ROOT / "tools" / "make_release.py").read_text(encoding="utf-8")
-        self.assertRegex(source, r'(?m)^VERSION = "0\.6\.0"$')
+        self.assertRegex(source, r'(?m)^VERSION = "0\.7\.0"$')
 
     def test_local_and_hub_health_report_the_version(self):
         tmp = tempfile.TemporaryDirectory(prefix="tsc-s6-version-")
@@ -1249,7 +1249,7 @@ class VersionQATests(unittest.TestCase):
             local_health = json.loads(response.read())
         finally:
             connection.close()
-        self.assertEqual(local_health["version"], "0.6.0")
+        self.assertEqual(local_health["version"], "0.7.0")
 
         connection = http.client.HTTPConnection(
             "127.0.0.1", hub_server.server_address[1], timeout=20
@@ -1262,7 +1262,7 @@ class VersionQATests(unittest.TestCase):
             hub_health = json.loads(response.read())
         finally:
             connection.close()
-        self.assertEqual(hub_health["version"], "0.6.0")
+        self.assertEqual(hub_health["version"], "0.7.0")
 
 
 if __name__ == "__main__":

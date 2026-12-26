@@ -1,7 +1,7 @@
 'use strict';
 
 /*
- * Hub UI DOM/API smoke test (Sprint 6 follow-up).
+ * Hub UI DOM/API smoke test.
  *
  * Loads hub/static/index.html + hub/static/app.js in linkedom, runs the UI
  * against a real hub server bound to an ephemeral loopback port with a
@@ -10,9 +10,10 @@
  *   - sign-in rejects an empty and a wrong token, accepts the real token;
  *   - the token lives in sessionStorage and the Authorization header only,
  *     never in the DOM or a request URL;
- *   - the mod table shows parsed names/versions and missing-dependency chips;
- *   - mod detail shows the raw localised text and reserved-state notice;
- *   - dependency plans render dependency-first order, missing deps and cycles;
+ *   - the library defaults to uploaded packages, with a labelled filter;
+ *   - the table and detail show parsed metadata and human-readable package status;
+ *   - plans preserve dependency-first order and distinguish incomplete packages,
+ *     missing dependencies and cycles;
  *   - search filters by name, slug, category and dependency;
  *   - the page exposes no upload/delete control and issues GET requests only;
  *   - sign-out clears the token, table, selection and plan;
@@ -235,6 +236,11 @@ function seedFixtures() {
       filename: 'CafeUtrecht.zip', slug: 'cafe-utrecht', size: 1048576, upload: true,
       localised: '[V1.0] -> Café -> Utrecht', provider: 'Atelier', category: 'routes', product: 'Routes',
     });
+    // Uploaded, but its existing dependency is not yet uploaded (not absent).
+    ids.extension = await seedMod({
+      filename: 'Extension.zip', slug: 'extension', size: 440, upload: true,
+      localised: '[V1.0] -> Extension', category: 'add-ons', dependencies: ['ghost-route'],
+    });
     return ids;
   })();
 }
@@ -308,6 +314,11 @@ function mountUi(initialToken) {
     element.value = value;
     fire(element, 'input');
   };
+  const check = (id, checked) => {
+    const element = $(id);
+    element.checked = checked;
+    fire(element, 'change');
+  };
   return {
     document,
     $,
@@ -318,14 +329,15 @@ function mountUi(initialToken) {
     click: (element) => fire(element, 'click'),
     submit: (element) => fire(element, 'submit'),
     input,
+    check,
     rows: () => [...document.querySelectorAll('#mods-body tr')],
-    selectBySlug: (slug) => {
+    selectBySlug: (slug, clickDetail = 1) => {
       const row = document.querySelectorAll('#mods-body tr');
       const match = [...row].find((tr) => tr.querySelector('.mod-slug')?.textContent === slug);
       assert(match, `table row for slug ${slug}`);
       const button = match.querySelector('button[data-select]');
       assert(button, `select button for slug ${slug}`);
-      fire(button, 'click');
+      fire(button, 'click', { detail: clickDetail });
       return button;
     },
   };
@@ -354,10 +366,10 @@ async function main() {
     const ids = await seedFixtures();
     const seeded = await hubJson('GET', '/api/mods');
     const health = await hubJson('GET', '/api/health');
-    assert.equal(seeded.mods.length, 6, 'six fixture mods listed by the API');
-    assert.equal(health.mods, 6);
-    assert.equal(health.packages, 3);
-    log('seeded 6 mods: 3 ready, 3 reserved (incl. missing-dep and cycle fixtures)');
+    assert.equal(seeded.mods.length, 7, 'seven fixture mods listed by the API');
+    assert.equal(health.mods, 7);
+    assert.equal(health.packages, 4);
+    log('seeded 7 mods: 4 ready, 3 reserved (incl. missing-dep and cycle fixtures)');
 
     /* ---- sign-in: empty and wrong tokens ---- */
     const ui = mountUi();
@@ -370,6 +382,7 @@ async function main() {
     assert.equal(ui.requests.length, 0, 'no stored token: no API traffic before sign-in');
     assert.equal($('token-input').getAttribute('type'), 'password');
     assert.equal($('token-input').getAttribute('autocomplete'), 'off');
+    assert.match($('signin-view').textContent, /To publish or install, use the Windows manager → Hub\./);
 
     // Empty token is refused locally, without a request.
     ui.submit($('signin-form'));
@@ -398,14 +411,16 @@ async function main() {
     log('sign-in refuses an empty token locally and a wrong token with HTTP 401');
 
     /* ---- sign-in: correct token ---- */
+    let libraryFocused = false;
+    $('mods-heading').addEventListener('focus', () => { libraryFocused = true; }, { once: true });
     ui.input('token-input', TOKEN);
     assert.equal($('token-input').hasAttribute('aria-invalid'), false);
     ui.submit($('signin-form'));
     await wait(
-      () => $('app-view').hidden === false && ui.rows().length === 6,
+      () => $('app-view').hidden === false && ui.rows().length === 4,
       'signed-in mod table'
     );
-    await wait(() => $('sr-status').textContent === 'Loaded 6 mods.', 'load announcement');
+    await wait(() => $('sr-status').textContent === '4 mods shown · 3 hidden (no uploaded package).', 'load announcement');
 
     assert.equal($('signin-view').hidden, true);
     assert.equal($('signin-error').textContent, '');
@@ -413,9 +428,9 @@ async function main() {
     assert.equal($('signout-btn').hidden, false);
     assert.equal($('hub-pill').hidden, false);
     assert.equal($('hub-pill').textContent, `Hub v${String(health.version).replace(/^v/i, '')}`);
-    assert.equal($('hub-pill').getAttribute('title'), '6 mods, 3 packages');
+    assert.equal($('hub-pill').getAttribute('title'), '7 mods, 4 packages');
     assert.equal($('token-input').value, '', 'token input is cleared after sign-in');
-    assert.equal($('mod-count').textContent, '6 mods');
+    assert.equal($('mod-count').textContent, '4 mods shown · 3 hidden (no uploaded package)');
     assert.equal($('list-status').textContent, '');
     assert.equal($('mods-table-wrap').hidden, false);
     assert.equal($('mods-empty').hidden, true);
@@ -423,6 +438,21 @@ async function main() {
     assert.equal($('detail-card').hidden, true);
     assert.equal($('refresh-btn').getAttribute('aria-busy'), null);
     assert.equal($('refresh-btn').getAttribute('aria-disabled'), null);
+    assert.equal($('app-view').getAttribute('aria-labelledby'), 'mods-heading');
+    assert.equal($('mods-heading').textContent, 'Read-only library');
+    assert.equal($('mods-heading').getAttribute('tabindex'), '-1');
+    assert.equal(libraryFocused, true, 'sign-in moves programmatic focus to the library heading');
+    assert.equal($('sr-status').getAttribute('role'), 'status');
+    assert.equal($('sr-status').getAttribute('aria-live'), 'polite');
+    assert.equal($('show-incomplete').getAttribute('type'), 'checkbox');
+    assert.equal($('show-incomplete').checked, false);
+    assert.equal(ui.document.querySelector('label[for="show-incomplete"]').textContent.trim(), 'Include mods not yet uploaded');
+    assert.equal(ui.document.querySelector('label[for="mods-search"]').textContent, 'Search mods');
+    assert.deepEqual(
+      [...ui.document.querySelectorAll('.toolbar input, .toolbar button')].map((control) => control.id),
+      ['mods-search', 'show-incomplete', 'refresh-btn']
+    );
+    assert.equal(ui.rows().every((row) => cellsOf(row)[4].textContent === 'Package uploaded'), true);
 
     // Token storage: sessionStorage only, never the DOM.
     assert.equal(ui.storage.getItem(STORAGE_KEY), TOKEN);
@@ -443,6 +473,20 @@ async function main() {
     assert.equal(ui.requests[2].headers.Accept, 'application/json');
     log('sign-in succeeds; token kept in sessionStorage and Bearer header only');
 
+    /* ---- ready-only filter and search interaction ---- */
+    ui.input('mods-search', 'GHOST-DEP');
+    assert.equal(ui.rows().length, 0);
+    assert.equal($('empty-detail-hint').hidden, true, 'do not ask the user to select a row when there are none');
+    assert.match($('mods-empty').textContent, /No uploaded packages match your search.*Include mods not yet uploaded/);
+    ui.check('show-incomplete', true);
+    await wait(() => $('sr-status').textContent === '1 mod shown.', 'filter announcement');
+    assert.equal(ui.rows().length, 1);
+    assert.equal(ui.rows()[0].querySelector('.mod-slug').textContent, 'ghost-route');
+    assert.equal($('mods-search').value, 'GHOST-DEP', 'filter preserves the current search');
+    assert.equal(ui.requests.length, 3, 'searching and toggling the filter use the loaded library only');
+    ui.input('mods-search', '');
+    log('library defaults to uploaded packages and the labelled checkbox reveals incomplete entries');
+
     /* ---- mod table: parsed names/versions, states, dependency chips ---- */
     assert.equal(ui.rows().length, seeded.mods.length);
 
@@ -460,7 +504,7 @@ async function main() {
     assert.equal(cellsRoute[1].textContent, 'Fixture');
     assert.equal(cellsRoute[2].textContent, 'routes');
     assert.equal(cellsRoute[3].textContent, '2.0 KB');
-    assert.equal(cellsRoute[4].textContent, 'ready');
+    assert.equal(cellsRoute[4].textContent, 'Package uploaded');
     assert.equal(cellsRoute[4].querySelector('.pill').className, 'pill pill-ok');
     assert.equal(cellsRoute[5].querySelectorAll('.chip').length, 1);
     assert.equal(cellsRoute[5].querySelector('.chip').textContent, 'Asset Pack');
@@ -473,7 +517,7 @@ async function main() {
     assert.equal(cellsAsset[0].querySelector('.mod-slug').textContent, 'asset-pack');
     assert.equal(cellsAsset[2].textContent, 'assets');
     assert.equal(cellsAsset[3].textContent, '512 B');
-    assert.equal(cellsAsset[4].textContent, 'ready');
+    assert.equal(cellsAsset[4].textContent, 'Package uploaded');
     assert.equal(cellsAsset[5].textContent, 'None');
     assert.equal(cellsAsset[5].querySelectorAll('.chip').length, 0);
 
@@ -482,8 +526,8 @@ async function main() {
     assert.equal(cellsGhost[0].querySelector('button.select-btn').textContent, 'Select Ghost Route');
     assert.equal(cellsGhost[0].querySelector('.mod-version').textContent, 'v0.9');
     assert.equal(cellsGhost[3].textContent, '100 B');
-    assert.equal(cellsGhost[4].textContent, 'reserved');
-    assert.equal(cellsGhost[4].querySelector('.pill').className, 'pill pill-warn');
+    assert.equal(cellsGhost[4].textContent, 'Not yet uploaded');
+    assert.equal(cellsGhost[4].querySelector('.pill').className, 'pill pill-muted');
     const ghostChip = cellsGhost[5].querySelector('.chip.chip-missing');
     assert(ghostChip, 'missing dependency chip in the table');
     assert.equal(ghostChip.getAttribute('title'), 'Dependency is not on this hub');
@@ -492,7 +536,7 @@ async function main() {
     assert.equal(cellsGhost[5].querySelectorAll('.chip').length, 1);
 
     const rowCycleA = rowBySlug(ui, 'cycle-a');
-    assert.equal(cellsOf(rowCycleA)[4].textContent, 'reserved');
+    assert.equal(cellsOf(rowCycleA)[4].textContent, 'Not yet uploaded');
     assert.equal(cellsOf(rowCycleA)[5].querySelector('.chip').textContent, 'Cycle B');
     assert.equal(cellsOf(rowCycleA)[5].querySelector('.chip-missing'), null);
     const rowCycleB = rowBySlug(ui, 'cycle-b');
@@ -505,7 +549,7 @@ async function main() {
     assert.equal(cellsCafe[0].querySelector('.mod-slug').textContent, 'cafe-utrecht');
     assert.equal(cellsCafe[1].textContent, 'Atelier');
     assert.equal(cellsCafe[3].textContent, '1.0 MB');
-    assert.equal(cellsCafe[4].textContent, 'ready');
+    assert.equal(cellsCafe[4].textContent, 'Package uploaded');
     assert.equal(cellsCafe[5].textContent, 'None');
     log('mod table shows parsed names/versions, states and missing-dependency chips');
 
@@ -513,7 +557,7 @@ async function main() {
     ui.input('mods-search', 'atelier');
     assert.equal(ui.rows().length, 1);
     assert.equal(ui.rows()[0].querySelector('.mod-slug').textContent, 'cafe-utrecht');
-    assert.equal($('mod-count').textContent, 'Showing 1 of 6 mods');
+    assert.equal($('mod-count').textContent, '1 mod shown');
     assert.equal($('mods-table-wrap').hidden, false);
 
     ui.input('mods-search', 'routes');
@@ -522,35 +566,38 @@ async function main() {
       ui.rows().map((tr) => tr.querySelector('.mod-slug').textContent).sort(),
       ['apeldoorn-amersfoort', 'cafe-utrecht', 'ghost-route']
     );
-    assert.equal($('mod-count').textContent, 'Showing 3 of 6 mods');
+    assert.equal($('mod-count').textContent, '3 mods shown');
 
     ui.input('mods-search', 'GHOST-DEP');
     assert.equal(ui.rows().length, 1);
     assert.equal(ui.rows()[0].querySelector('.mod-slug').textContent, 'ghost-route');
-    assert.equal($('mod-count').textContent, 'Showing 1 of 6 mods');
+    assert.equal($('mod-count').textContent, '1 mod shown');
 
     ui.input('mods-search', 'no-such-mod-zzz');
     assert.equal(ui.rows().length, 0);
     assert.equal($('mods-table-wrap').hidden, true);
     assert.equal($('mods-empty').hidden, false);
     assert.equal($('mods-empty').textContent, 'No mods match your search.');
-    assert.equal($('mod-count').textContent, 'Showing 0 of 6 mods');
+    assert.equal($('mod-count').textContent, '0 mods shown');
 
     ui.input('mods-search', '');
-    assert.equal(ui.rows().length, 6);
-    assert.equal($('mod-count').textContent, '6 mods');
+    assert.equal(ui.rows().length, 7);
+    assert.equal($('mod-count').textContent, '7 mods shown');
     assert.equal($('mods-empty').hidden, true);
     assert.equal($('mods-table-wrap').hidden, false);
     log('search filters by provider, category, dependency and clears to the full list');
 
     /* ---- detail: raw localised text ---- */
-    ui.selectBySlug('cafe-utrecht');
+    let detailFocused = false;
+    $('detail-title').addEventListener('focus', () => { detailFocused = true; }, { once: true });
+    ui.selectBySlug('cafe-utrecht', 0);
     await wait(() => $('detail-title').textContent === 'Café -> Utrecht', 'Café detail');
+    assert.equal(detailFocused, true, 'keyboard-style activation moves programmatic focus to the detail heading');
     assert.equal($('detail-card').hidden, false);
     assert.equal($('empty-detail-hint').hidden, true);
     assert.equal($('detail-actions').hidden, false);
     assert.equal($('detail-error').textContent, '');
-    assert.equal($('detail-state').querySelector('.pill.pill-ok').textContent, 'ready');
+    assert.equal($('detail-state').querySelector('.pill.pill-ok').textContent, 'Package uploaded');
     assert.equal($('plan-region').children.length, 0);
     assert.equal($('plan-status').textContent, '');
     const selectedRows = ui.rows().filter((tr) => tr.classList.contains('selected'));
@@ -577,7 +624,7 @@ async function main() {
     assert.equal(kv.get('Category'), 'routes');
     assert.equal(kv.get('Filename'), 'CafeUtrecht.zip');
     assert.equal(kv.get('Size'), '1.0 MB');
-    assert.equal(kv.get('Upload state'), 'ready');
+    assert.equal(kv.get('Package status'), 'Package uploaded');
     assert.equal(kv.get('SHA-256'), ids.cafe.sha256);
     assert.match(kv.get('Created'), /\d{4}-\d{2}-\d{2}T/);
     assert.match(kv.get('Updated'), /\d{4}-\d{2}-\d{2}T/);
@@ -618,7 +665,7 @@ async function main() {
     assert.equal($('plan-region').children.length, 0, 'plan is cleared on a new selection');
     assert.equal($('plan-status').textContent, '');
     assert.equal($('detail-card').hidden, false);
-    assert.equal($('detail-state').querySelector('.pill.pill-ok').textContent, 'ready');
+    assert.equal($('detail-state').querySelector('.pill.pill-ok').textContent, 'Package uploaded');
     assert.equal($('detail-body').querySelector('pre.raw').textContent, '[V2.0] -> Apeldoorn -> Amersfoort');
     const routeDeps = [...$('detail-body').querySelectorAll('.dep-list li')];
     assert.equal(routeDeps.length, 1);
@@ -668,8 +715,8 @@ async function main() {
       () => $('detail-title').textContent === 'Ghost Route' && $('detail-body').querySelector('dl.kv'),
       'Ghost detail'
     );
-    assert.equal($('detail-state').querySelector('.pill.pill-warn').textContent, 'reserved');
-    assert.match($('detail-body').textContent, /This mod is reserved/);
+    assert.equal($('detail-state').querySelector('.pill.pill-muted').textContent, 'Not yet uploaded');
+    assert.match($('detail-body').textContent, /This mod is listed, but its package has not been uploaded yet/);
     assert.equal($('detail-body').querySelector('pre.raw').textContent, '[V0.9] -> Ghost Route');
     const ghostDeps = [...$('detail-body').querySelectorAll('.dep-list li')];
     assert.equal(ghostDeps.length, 1);
@@ -682,13 +729,14 @@ async function main() {
       () => /Not installable/.test($('plan-status').textContent) && $('plan-btn').getAttribute('aria-busy') === null,
       'Ghost plan'
     );
-    assert.equal($('plan-status').textContent, 'Not installable — 1 missing dependency: ghost-dep.');
+    assert.equal($('plan-status').textContent, 'Not installable — 1 missing dependency: ghost-dep; not yet uploaded: Ghost Route.');
     assert.match($('plan-status').className, /banner-bad/);
     items = planItems(ui);
     assert.equal(items.length, 1);
     assert.equal(items[0].querySelector('.plan-name').textContent, 'Ghost Route');
     assert(items[0].classList.contains('plan-selected'));
     assert.equal(items[0].querySelector('.pill').textContent, 'Selected');
+    assert.equal(items[0].querySelector('.pill-muted').textContent, 'Not yet uploaded');
     const missingHeading = ui.document.querySelector('#missing-heading');
     assert(missingHeading, 'missing dependencies section');
     assert.equal(missingHeading.textContent, 'Missing dependencies');
@@ -711,7 +759,7 @@ async function main() {
       () => /dependency cycle/.test($('plan-status').textContent) && $('plan-btn').getAttribute('aria-busy') === null,
       'Cycle plan'
     );
-    assert.equal($('plan-status').textContent, 'Not installable — dependency cycle: cycle-a, cycle-b.');
+    assert.equal($('plan-status').textContent, 'Not installable — dependency cycle: cycle-a, cycle-b; not yet uploaded: Cycle B, Cycle A.');
     assert.match($('plan-status').className, /banner-bad/);
     items = planItems(ui);
     assert.deepEqual(
@@ -728,6 +776,24 @@ async function main() {
     assert.equal(ui.document.querySelector('#missing-heading'), null);
     log('plan reports a dependency cycle across the involved mods');
 
+    /* ---- a hidden incomplete dependency still appears in a plan ---- */
+    ui.check('show-incomplete', false);
+    assert.equal(ui.rows().length, 4);
+    assert.equal($('detail-title').textContent, 'Cycle A', 'filter does not close an open detail');
+    assert.equal(planItems(ui).length, 2, 'filter does not discard an open plan');
+    const extension = rowBySlug(ui, 'extension');
+    assert.equal(cellsOf(extension)[4].textContent, 'Package uploaded');
+    assert.equal(cellsOf(extension)[5].querySelector('.chip-missing'), null, 'an existing dependency is not missing');
+    ui.selectBySlug('extension');
+    await wait(() => $('detail-title').textContent === 'Extension' && !$('detail-actions').hidden, 'extension detail');
+    ui.click($('plan-btn'));
+    await wait(() => planItems(ui).length === 2 && !$('plan-btn').hasAttribute('aria-busy'), 'extension plan');
+    assert.match($('plan-status').textContent, /not yet uploaded: Ghost Route/);
+    assert.equal(planItems(ui)[0].querySelector('.pill-muted').textContent, 'Not yet uploaded');
+    assert.match(ui.document.querySelector('#missing-heading').closest('section').textContent, /ghost-dep/);
+    assert.doesNotMatch(ui.document.querySelector('#missing-heading').closest('section').textContent, /Ghost Route/);
+    log('a hidden, incomplete dependency is named in the plan and is distinct from an absent entry');
+
     /* ---- read-only UI and request log ---- */
     for (const button of ui.document.querySelectorAll('button')) {
       assert.doesNotMatch(
@@ -742,8 +808,7 @@ async function main() {
     assert.equal(ui.document.querySelectorAll('a[href]').length, 1);
     assert.equal(ui.document.querySelector('a[href]').getAttribute('href'), '#main');
     assert.equal(ui.document.querySelectorAll('[contenteditable]').length, 0);
-    assert.match(ui.visibleText(), /This page is read-only\./);
-    assert.match(ui.visibleText(), /Upload packages and install mods from the TSC Mod Manager client\./);
+    assert.match($('library-help').textContent, /To publish or install, use the Windows manager → Hub\./);
 
     const expectedPaths = [
       '/api/health', '/api/health', '/api/mods',
@@ -751,6 +816,7 @@ async function main() {
       `/api/mods/${ids.route.id}`, `/api/mods/${ids.route.id}/plan`,
       `/api/mods/${ids.ghost.id}`, `/api/mods/${ids.ghost.id}/plan`,
       `/api/mods/${ids.cycleA.id}`, `/api/mods/${ids.cycleA.id}/plan`,
+      `/api/mods/${ids.extension.id}`, `/api/mods/${ids.extension.id}/plan`,
     ];
     assert.deepEqual(ui.requests.map((r) => r.path), expectedPaths);
     for (const [index, request] of ui.requests.entries()) {
@@ -769,6 +835,7 @@ async function main() {
     log('UI is read-only: no upload/delete controls, GET-only requests, no token in URL/DOM');
 
     /* ---- sign-out ---- */
+    ui.check('show-incomplete', true);
     const requestsBeforeSignOut = ui.requests.length;
     ui.click($('signout-btn'));
     assert.equal($('signin-view').hidden, false);
@@ -781,14 +848,16 @@ async function main() {
     assert.equal(ui.storage.getItem(STORAGE_KEY), null);
     assert.equal(ui.storage.length, 0);
     assert.equal(ui.rows().length, 0);
+    assert.equal($('show-incomplete').checked, false);
     assert.equal($('mod-count').textContent, '');
+    assert.equal($('sr-status').textContent, '', 'sign-out clears library announcements');
     assert.equal($('mods-table-wrap').hidden, true);
     assert.equal($('mods-empty').hidden, true);
     assert.equal($('detail-card').hidden, true);
     assert.equal($('detail-title').textContent, 'Mod detail');
     assert.equal($('detail-body').children.length, 0);
     assert.equal($('plan-region').children.length, 0);
-    assert.equal($('empty-detail-hint').hidden, false);
+    assert.equal($('empty-detail-hint').hidden, true);
     assert.equal(ui.requests.length, requestsBeforeSignOut, 'sign-out needs no network call');
     assert.equal(ui.html().includes(TOKEN), false);
     log('sign-out clears token, table, selection and plan without a network call');
@@ -796,7 +865,7 @@ async function main() {
     /* ---- stored session: resume and stale token ---- */
     const uiResume = mountUi(TOKEN);
     await wait(
-      () => uiResume.$('app-view').hidden === false && uiResume.rows().length === 6,
+      () => uiResume.$('app-view').hidden === false && uiResume.rows().length === 4,
       'stored sign-in resume'
     );
     assert.equal(uiResume.storage.getItem(STORAGE_KEY), TOKEN);
@@ -804,7 +873,7 @@ async function main() {
     assert.equal(uiResume.$('signin-view').hidden, true);
     assert.equal(uiResume.$('signin-note').textContent, '');
     assert.equal(uiResume.$('signin-error').textContent, '');
-    assert.equal(uiResume.$('mod-count').textContent, '6 mods');
+    assert.equal(uiResume.$('mod-count').textContent, '4 mods shown · 3 hidden (no uploaded package)');
     assert.deepEqual(uiResume.requests.slice(0, 2).map((r) => r.path), ['/api/health', '/api/mods']);
     assert.equal(uiResume.requests[0].headers.Authorization, `Bearer ${TOKEN}`);
     assert.equal(uiResume.requests[1].headers.Authorization, `Bearer ${TOKEN}`);
@@ -833,7 +902,7 @@ async function main() {
     log('a stale stored token is discarded and the sign-in form explains why');
 
     const totalRequests = ui.requests.length + uiResume.requests.length + uiStale.requests.length;
-    log(`hub UI smoke passed (${totalRequests} UI requests, 6 seeded mods)`);
+    log(`hub UI smoke passed (${totalRequests} UI requests, 7 seeded mods)`);
   } finally {
     await stopHub();
     try { fs.rmSync(tmp, { recursive: true, force: true }); } catch (_err) { /* ignore */ }

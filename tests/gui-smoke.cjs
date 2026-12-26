@@ -19,38 +19,51 @@ const registerCalls=[];let registerReply={status:200,body:{ok:true,install_path:
 const registryStatusBody=()=>({ok:true,supported:registrySupported,platform:'win32',install_path:game+'\\',exe_path:game+'\\RailWorks.exe',views:{'32':{ok:true,install_path:game+'\\',exe_path:game+'\\RailWorks.exe'},'64':{ok:false,error:'Access is denied'}},matches_saved_root:!!registrySavedRoot,exe_exists:true,needs_elevation:true,already_correct:false,error:registrySupported?'':(registrySupportedReason||'Registry is only supported on Windows.')});
 // Sprint 6 fixtures: Hub tab and stored-key selectors. New endpoints are stubbed so the GUI
 // contract is exercised independently of backend timing; existing endpoints still hit the real app.
-const hubCalls=[],previewCalls=[],commitCalls=[],discardCalls=[],previewTokens=[],mockPlanNames=new Map();let browseReply='';
-let hubUploadReply=null,holdUpload=false,releaseUpload=null,hubInstallReply=null,mockPlanSeq=0;
+const hubCalls=[],previewCalls=[],commitCalls=[],allCommitCalls=[],discardCalls=[],previewTokens=[],mockPlanNames=new Map();let browseReply=[];
+const browseCalls=[],diagnosticCalls=[],downloadClicks=[],downloadBlobs=[];
+let diagnosticReply=null,previewOverride=null,commitOverride=null;
+let trackedPreviewOverride=null,trackedUploadOverride=null,clockOffset=0;
+const localDate=class extends Date{static now(){return Date.now()+clockOffset;}};
+const localURL=class extends URL{
+  static createObjectURL(blob){downloadBlobs.push(blob);return `blob:synthetic/${downloadBlobs.length}`;}
+  static revokeObjectURL(){}
+};
+let hubUploadReply=null,holdUpload=false,releaseUpload=null,hubInstallReply=null,hubPlanOverride=null,mockPlanSeq=0;
 const hubMods=[
   {id:1,slug:'route',name:'Apeldoorn -> Amersfoort -> Utrecht',parsed_name:'Apeldoorn -> Amersfoort -> Utrecht',parsed_version:'2.0',version:'2.0',provider:'Fixture',product:'Routes',category:'freeware',size_bytes:2097152,state:'ready',sha256:'a'.repeat(64),localised_raw:'[V2.0] -> Apeldoorn -> Amersfoort -> Utrecht',dependencies:[{slug:'assetpack',name:'Asset Pack',missing:false}]},
   {id:2,slug:'assetpack',name:'Asset Pack',version:'1.2',provider:'Fixture',product:'Assets',category:'freeware',size_bytes:1048576,state:'ready',sha256:'b'.repeat(64),localised_raw:'',dependencies:[]},
-  {id:3,slug:'broken',name:'Broken Route',version:'1.0',provider:'Fixture',size_bytes:512,state:'reserved',sha256:'c'.repeat(64),localised_raw:'Broken Route',dependencies:[{slug:'ghost',name:'Ghost',missing:true}]},
+  {id:3,slug:'broken',name:'Broken Route',version:'1.0',provider:'Fixture',size_bytes:512,state:'ready',sha256:'c'.repeat(64),localised_raw:'Broken Route',dependencies:[{slug:'ghost',name:'Ghost',missing:true}]},
+  {id:4,slug:'unfinished',name:'Incomplete reservation',version:'1.0',provider:'Fixture',size_bytes:512,state:'reserved',sha256:'d'.repeat(64),dependencies:[]},
 ];
 const installFixture=(source,name)=>{const token='mock-plan-'+(++mockPlanSeq);mockPlanNames.set(token,{name});return {token,source,source_type:'zip',file_count:1,total_size:4,detected:{name,version:'1.0',provider:'Fixture',product:'Pack',category:'freeware'},warnings:[],needs_run:false,files:[{source:'Fixture/file.bin',target:'Assets/Fixture/file.bin',size:4,conflict:{exists:false,blocked:false,owner:''}}],excluded:[],docs:[],readme:'',readme_name:'',update:null,license_required:true};};
 const jsonReply=(status,body)=>({ok:status>=200&&status<300,status,json:async()=>body});
 const realFetch=fetch;
 const fire=(el,type,init={})=>{const ev=new window.Event(type,{bubbles:true});for(const [k,v] of Object.entries(init))Object.defineProperty(ev,k,{value:v});el.dispatchEvent(ev);};
-vm.runInNewContext(fs.readFileSync('web/app.js','utf8'),{document,Event:window.Event,clearTimeout,setTimeout:(fn,ms)=>{const timer=setTimeout(fn,ms);timer.unref();return timer;},confirm:()=>true,fetch:async (resource,opts={})=>{const target=new URL(resource,url);
+vm.runInNewContext(fs.readFileSync('web/app.js','utf8'),{document,Event:window.Event,URL:localURL,Date:localDate,Blob,clearTimeout,setTimeout:(fn,ms)=>{const timer=setTimeout(fn,ms);timer.unref();return timer;},confirm:()=>true,fetch:async (resource,opts={})=>{const target=new URL(resource,url);assert.equal(target.origin,new URL(url).origin,'UI may only contact its local backend');
   if(target.pathname==='/api/fresh/reset'){const resetBody=JSON.parse(opts.body||'{}');resetCalls.push(resetBody);if(!resetBody.keep_settings){registrySavedRoot='';mockSettingsCleared=true;}if(holdReset)await new Promise(resolve=>{releaseReset=resolve;});if(resetFail)return {ok:false,status:resetFail.status,json:async()=>({ok:false,error:resetFail.error})};freshState={fresh_start:true,checklist:freshState.checklist.map((x,i)=>({...x,done:i===0?true:x.done}))};return {ok:true,status:200,json:async()=>({ok:true,...resetPayload})};}
   if(target.pathname==='/api/registry/status'){registryStatusCalls++;const body=registryStatusBody();if(registryOverride)Object.assign(body,registryOverride);return {ok:true,status:200,json:async()=>body};}
   if(target.pathname==='/api/registry/register'){registerCalls.push(JSON.parse(opts.body||'{}'));const rep=registerReply;return {ok:rep.status>=200&&rep.status<300,status:rep.status,json:async()=>rep.body};}
-  if(target.pathname==='/api/hub/test'){hubCalls.push({kind:'test'});return jsonReply(200,{ok:true,version:'0.6.0'});}
+  if(target.pathname==='/api/hub/test'){hubCalls.push({kind:'test'});return jsonReply(200,{ok:true,version:'0.7.0'});}
   if(target.pathname==='/api/hub/mods'&&(!opts.method||opts.method==='GET')){hubCalls.push({kind:'mods'});return jsonReply(200,{ok:true,mods:hubMods});}
   const hubPlanMatch=target.pathname.match(/^\/api\/hub\/mods\/([^/]+)\/plan$/);
-  if(hubPlanMatch){const id=decodeURIComponent(hubPlanMatch[1]);hubCalls.push({kind:'plan',id});if(id==='3')return jsonReply(200,{ok:true,installable:false,mods:[{...hubMods[2]}],missing:[{slug:'ghost',name:'Ghost'}],cycle:[]});return jsonReply(200,{ok:true,installable:true,mods:[{id:2,slug:'assetpack',name:'Asset Pack',version:'1.2',size_bytes:1048576,installed:true},{id:1,slug:'route',name:'Apeldoorn -> Amersfoort -> Utrecht',version:'2.0',size_bytes:2097152,installed:false,selected:true}],missing:[],cycle:[]});}
+  if(hubPlanMatch){const id=decodeURIComponent(hubPlanMatch[1]);hubCalls.push({kind:'plan',id});if(hubPlanOverride)return jsonReply(200,hubPlanOverride);if(id==='3')return jsonReply(200,{ok:true,installable:false,mods:[{...hubMods[2]}],missing:[{slug:'ghost',name:'Ghost'}],cycle:[]});return jsonReply(200,{ok:true,installable:true,mods:[{id:2,slug:'assetpack',name:'Asset Pack',version:'1.2',size_bytes:1048576,installed:true},{id:1,slug:'route',name:'Apeldoorn -> Amersfoort -> Utrecht',version:'2.0',size_bytes:2097152,installed:false,selected:true}],missing:[],cycle:[]});}
   if(target.pathname==='/api/hub/install'){const body=JSON.parse(opts.body||'{}');hubCalls.push({kind:'install',body});const rep=hubInstallReply||{result:{mods:[{slug:'assetpack',name:'Asset Pack',status:'skipped',reason:'Already installed'},{slug:'route',name:'Apeldoorn -> Amersfoort -> Utrecht',status:'installed'}],installed:1,skipped:1,failed:0}};return jsonReply(200,{ok:true,...rep});}
   if(target.pathname==='/api/hub/upload'){const body=JSON.parse(opts.body||'{}');hubCalls.push({kind:'upload',body});if(holdUpload)await new Promise(resolve=>{releaseUpload=resolve;});const rep=hubUploadReply||{status:201,body:{ok:true,mod:{id:9,slug:'new-mod',name:body.name||'AssetPack'}}};return jsonReply(rep.status,rep.body);}
+  if(target.pathname==='/api/hub/upload/tracked/preview'){const body=JSON.parse(opts.body||'{}');hubCalls.push({kind:'tracked-preview',body});const response=await realFetch(target,opts);if(trackedPreviewOverride)return trackedPreviewOverride(response);return response;}
+  if(target.pathname==='/api/hub/upload/tracked'){const body=JSON.parse(opts.body||'{}');hubCalls.push({kind:'tracked-upload',body});if(!trackedUploadOverride)throw Error('Unexpected tracked publish; no remote I/O allowed in this DOM smoke');return trackedUploadOverride(body);}
   if(target.pathname==='/api/localisation/parse'){const body=JSON.parse(opts.body||'{}');hubCalls.push({kind:'parse',body});const text=String(body.text||'');const version=(text.match(/\[v?(\d+(?:\.\d+)*)\]/i)||[])[1]||'';const name=text.replace(/^\s*\[[^\]]+\]\s*(?:->\s*)?/,'').replace(/\s*->\s*/g,' -> ').trim();return jsonReply(200,{ok:true,raw:text,english:name,language_used:'en',fallback_used:false,name,version,version_raw:version?'V'+version:'',segments:name?name.split(' -> '):[]});}
-  if(target.pathname==='/api/install/preview'){const body=JSON.parse(opts.body||'{}');previewCalls.push(body);if(body.key_id!=null)return jsonReply(200,{ok:true,plan:{...installFixture(body.source,'Stored Key Route')}});if(typeof body.password==='string'&&body.password!=='')return jsonReply(200,{ok:true,plan:{...installFixture(body.source,'One-off Key Route')}});if(/Protected/i.test(String(body.source||'')))return jsonReply(400,{ok:false,error:'This package is password protected. Enter the vendor key or choose a stored key.'});}
-  if(target.pathname==='/api/install/commit'){const body=JSON.parse(opts.body||'{}');if(String(body.token||'').startsWith('mock-plan-')){commitCalls.push(body);const meta=mockPlanNames.get(body.token)||{name:'Mock mod'};return jsonReply(200,{ok:true,result:{name:meta.name,status:'installed',copied:1,skipped:0,failed:[],warnings:[],log:'mock commit'}});}}
+  if(target.pathname==='/api/install/preview'){const body=JSON.parse(opts.body||'{}');previewCalls.push(body);const reply=await previewOverride?.(body);if(reply)return reply;if(body.key_id!=null)return jsonReply(200,{ok:true,plan:{...installFixture(body.source,'Stored Key Route')}});if(typeof body.password==='string'&&body.password!=='')return jsonReply(200,{ok:true,plan:{...installFixture(body.source,'One-off Key Route')}});if(/Protected/i.test(String(body.source||'')))return jsonReply(400,{ok:false,error:'This package is password protected. Enter the vendor key or choose a stored key.'});}
+  if(target.pathname==='/api/install/commit'){const body=JSON.parse(opts.body||'{}');allCommitCalls.push(body);const reply=await commitOverride?.(body);if(reply)return reply;if(String(body.token||'').startsWith('mock-plan-')){commitCalls.push(body);const meta=mockPlanNames.get(body.token)||{name:'Mock mod'};return jsonReply(200,{ok:true,result:{name:meta.name,status:'installed',copied:1,skipped:0,failed:[],warnings:[],log:'mock commit'}});}}
   if(target.pathname==='/api/install/preview'){const r=await realFetch(target,opts);try{const d=await r.clone().json();if(d.plan&&d.plan.token)previewTokens.push(d.plan.token);}catch(e){}return r;}
-  if(target.pathname==='/api/install/discard'){const body=JSON.parse(opts.body||'{}');discardCalls.push(body.token);}
-  if(target.pathname==='/api/browse')return jsonReply(200,{ok:true,path:browseReply});
+  if(target.pathname==='/api/install/discard'){const body=JSON.parse(opts.body||'{}');discardCalls.push(body.token);if(body.token.startsWith('mock-plan-'))return jsonReply(200,{ok:true});}
+  if(target.pathname==='/api/browse'){const body=JSON.parse(opts.body||'{}');browseCalls.push(body);return jsonReply(200,{ok:true,paths:browseReply});}
+  if(target.pathname==='/api/diagnostics'){diagnosticCalls.push({method:opts.method,body:opts.body&&JSON.parse(opts.body)});if(opts.method==='GET'){assert.equal(opts.cache,'no-store');if(diagnosticReply)return jsonReply(200,diagnosticReply);}}
   const r=await realFetch(target,opts);
   if(target.pathname==='/api/settings'&&opts.method==='POST')mockSettingsCleared=false;
   if(target.pathname==='/api/state'){const d=await r.json();seen.push([resource,r.status]);const base=mockSettingsCleared?{...d.config,settings:{...d.config.settings,railworks_root:''},root_status:{...d.config.root_status,configured:false,valid:false,path:'',message:'No RailWorks folder saved yet.'}}:d.config;const cfg=base;return {ok:r.ok,status:r.status,json:async()=>({...d,config:cfg,summary:{...d.summary,launched_with_fresh:launchedWithFresh,root:mockSettingsCleared?'':d.summary.root,root_status:cfg?.root_status||d.summary.root_status},fresh_start:freshState.fresh_start,checklist:freshState.checklist})};}
   seen.push([resource,r.status]);return r;},navigator:{clipboard:{writeText:async()=>{}}}});
 const $=id=>document.getElementById(id); const click=(e)=>e.dispatchEvent(new window.Event('click',{bubbles:true})); const tab=id=>click(document.querySelector(`[data-tab=${id}]`));const set=(id,v)=>{$(id).value=v;};const wait=async(fn)=>{for(let j=0;j<500;j++){if(fn())return;await new Promise(r=>setTimeout(r,10));}throw Error(`Timed out; ${JSON.stringify(seen)}; ${$('toasts').textContent}`);};
+document.body.addEventListener('click',e=>{if(e.target.tagName==='A'&&e.target.hasAttribute('download'))downloadClicks.push({href:e.target.href,name:e.target.getAttribute('download')});});
 const goTab=async id=>{for(let j=0;j<500;j++){const b=document.querySelector(`[data-tab=${id}]`);if(b&&!b.disabled){b.click();break;}await new Promise(r=>setTimeout(r,5));}await wait(()=>$(`tab-${id}`).classList.contains('active'));};
 await wait(()=>$('stat-cards').children.length);
 let freshFocus=null,settingsFocus=null;
@@ -349,6 +362,9 @@ assert.equal(previewCalls.length,previewsBeforeCancel);
 assert.match(fs.readFileSync('web/style.css','utf8'),/input\[type="url"\]/);
 await goTab('hub');
 assert.equal($('page-title').textContent,'Hub');
+assert.equal($('hub-mode-browse').getAttribute('aria-pressed'),'true');
+assert($('hub-publish-view').classList.contains('hidden'));
+assert(!$('hub-connection-settings').hasAttribute('open'));
 assert.equal($('hub-status-pill').textContent,'Not configured');
 assert.equal($('hub-test').disabled,true);
 assert.match($('hub-mods-empty').textContent,/Save the hub URL and token/);
@@ -361,10 +377,12 @@ assert.equal(savedCfg.config.settings.hub_url,'http://hub.test:8088');
 assert.equal(savedCfg.config.settings.hub_token_set,true);
 assert(!JSON.stringify(savedCfg).includes('HUB-SECRET-TOKEN'));
 assert.equal($('hub-token').value,'');assert.match($('hub-token').placeholder,/Stored/);
+assert.equal($('hub-destination').textContent,'Destination: hub.test:8088');
+assert.equal($('hub-mods-body').querySelector('[data-id="4"]'),null,'incomplete reservations are not listed');
 assert(!document.body.textContent.includes('HUB-SECRET-TOKEN'));
 assert.equal($('hub-forget').disabled,false);
 click($('hub-test'));
-await wait(()=>/0\.6\.0/.test($('hub-test-result').textContent));
+await wait(()=>/0\.7\.0/.test($('hub-test-result').textContent));
 assert.match($('hub-test-result').textContent,/Connected/);
 set('hub-mods-search','Broken');$('hub-mods-search').dispatchEvent(new window.Event('input',{bubbles:true}));
 await wait(()=>$('hub-mods-body').children.length===1);
@@ -419,7 +437,46 @@ click($('hub-mod-detail').querySelector('[data-act=hub-plan]'));
 await wait(()=>$('hub-plan').textContent.includes('Missing dependencies'));
 assert.match($('hub-plan').textContent,/Not installable/);
 assert.equal($('hub-plan').querySelector('[data-act=hub-install]').disabled,true);
+
+// A reserved prerequisite exists on the Hub, but cannot be installed yet.
+hubPlanOverride={ok:true,installable:false,mods:[hubMods[3],hubMods[2]],missing:[],cycle:[]};
+const planCount=hubCalls.filter(x=>x.kind==='plan').length;
+const mutationsBeforePlan=hubCalls.filter(x=>x.kind==='install'||x.kind.includes('upload')).length;
+click($('hub-mod-detail').querySelector('[data-act=hub-plan]'));
+await wait(()=>hubCalls.filter(x=>x.kind==='plan').length===planCount+1&&$('hub-plan').textContent.includes('Incomplete reservation'));
+const planText=$('hub-plan').textContent;
+assert.match(planText,/Package not yet uploaded: Incomplete reservation.*Hub → Publish.*refresh the plan/i);
+assert.doesNotMatch(planText,/Missing dependencies|cyclic dependencies|Dependency cycle/i);
+assert.match($('hub-plan').querySelector('tbody tr').textContent,/Not yet uploaded/);
+const blockedDetail=$('hub-mod-detail').querySelector('[data-act=hub-install]');
+const blockedPlan=$('hub-plan').querySelector('[data-act=hub-install]');
+assert.equal(blockedDetail.disabled,true);assert.equal(blockedPlan.disabled,true);
+// Simulate a forced activation to exercise the handler, not just native disabling.
+blockedDetail.disabled=false;click(blockedDetail);blockedPlan.disabled=false;click(blockedPlan);
+assert.equal(hubCalls.filter(x=>x.kind==='install'||x.kind.includes('upload')).length,mutationsBeforePlan);
+const reopenPlan=$('hub-mod-detail').querySelector('[data-act=hub-plan]');
+let returnedToPlan=false;reopenPlan.focus=()=>{returnedToPlan=true;};
+click($('hub-plan').querySelector('[data-act=hub-plan-close]'));
+assert(returnedToPlan,'Close plan restores focus to its opener');
+assert($('hub-plan').classList.contains('hidden'));
+assert.equal(blockedDetail.disabled,true,'closing the plan does not make a known blocked package installable');
+assert.match($('hub-plan-status').textContent,/Not installable/);
+assert.equal($('mods-search').getAttribute('aria-label'),'Search installed mods');
+hubPlanOverride={ok:true,installable:false,mods:[hubMods[2]],missing:[],cycle:['broken','assetpack','broken']};
+click(reopenPlan);await wait(()=>$('hub-plan').textContent.includes('Dependency cycle:'));
+assert.match($('hub-plan').textContent,/broken → assetpack → broken/);
+assert.doesNotMatch($('hub-plan').textContent,/not yet uploaded|Missing dependencies/i);
+assert.equal($('hub-mod-detail').querySelector('[data-act=hub-install]').disabled,true);
+assert.equal(hubCalls.filter(x=>x.kind==='install'||x.kind.includes('upload')).length,mutationsBeforePlan);
+hubPlanOverride=null;
 // Localisation preview and upload with a dependency and progress.
+const requestsBeforeMode=hubCalls.length;
+click($('hub-mode-publish'));
+assert.equal($('hub-mode-publish').getAttribute('aria-pressed'),'true');
+assert($('hub-browse-view').classList.contains('hidden'));assert(!$('hub-publish-view').classList.contains('hidden'));
+assert(!$('hub-upload-options').hasAttribute('open'));
+$('hub-upload-options').setAttribute('open','');
+assert.equal(hubCalls.length,requestsBeforeMode,'choosing Publish and expanding options send no request');
 set('hub-upload-path','C:\\Mods\\AssetPack.zip');
 set('hub-upload-localised','[V2.0] -> Apeldoorn -> Amersfoort -> Utrecht');
 $('hub-upload-localised').dispatchEvent(new window.Event('input',{bubbles:true}));
@@ -487,7 +544,7 @@ click($('install-analyze'));
 await wait(()=>$('p-name')&&$('p-name').value==='Source Beta'&&document.querySelector('[data-act=commit]'));
 assert.doesNotMatch($('install-plan').textContent,/Source Alpha|Update target/);
 const betaToken=previewTokens[previewTokens.length-1];
-browseReply=regAlpha;click($('install-browse'));
+browseReply=[regAlpha];click($('install-browse'));
 await wait(()=>$('install-plan').classList.contains('hidden')&&discardCalls.includes(betaToken));
 assert.equal($('install-source').value,regAlpha);
 assert.equal($('install-plan').textContent.trim(),'');
@@ -529,5 +586,340 @@ assert.equal(previewCalls[previewCalls.length-1].update_mod_id,undefined);
 const pendingToken=previewTokens[previewTokens.length-1];
 click(document.querySelector('[data-act=cancel]'));
 await wait(()=>$('install-plan').classList.contains('hidden')&&discardCalls.includes(pendingToken));
-console.log('DOM/API smoke passed: all eleven tabs, root status, settings, Manager data card and unchanged reset flow, RailWorks registry card/status/register/errors/escaping, nonmutating preview, stale preview/update-target clearing when the install source changes (typed and browsed) and on Begin update, update replacement flow, accented install, masked dummy key, confirmed uninstall, Fresh Start tab/checklist, confirm gating, reset payload/response and modal error handling, stored-key form/prompt selection with key_id-only requests, Hub connection/remote list/localisation preview/upload/plan/install with partial-failure results. Not a browser rendering test.');
+
+// Queue selection is explicit and stable; the picker returns paths, never a delimited string.
+const queueRels=['Skip','Retry','Confirm','Never'].map(x=>`Assets/Queue/${x}.bin`);
+const queuePaths=queueRels.map((rel,i)=>mkPack(['Queue ; skip','Queue retry','Queue confirm','Queue never'][i],rel,`queue-${i}`));
+let queueFocus='';const prevFocus=window.HTMLElement.prototype.focus;
+window.HTMLElement.prototype.focus=function(){queueFocus=this.getAttribute('aria-current')==='step'?this.textContent.slice(0,queuePaths.find(p=>this.textContent.startsWith(p))?.length):this.id;return prevFocus?.call(this);};
+headingProto.focus=function(){if(this.id==='install-preview-title')queueFocus=this.id;return originalHeadingFocus.call(this);};
+await goTab('mods');await wait(()=>!document.querySelector('[data-tab=mods]').disabled);
+click([...$('mods-body').querySelectorAll('[data-act=update]')].find(b=>b.closest('tr').textContent.includes('Update Base Pack')));
+await wait(()=>$('tab-install').classList.contains('active')&&/Updating/.test($('install-plan').textContent));
+const queuePreviews=previewCalls.length,queueCommits=allCommitCalls.length;
+browseReply=[...queuePaths,queuePaths[1]];click($('install-browse'));
+const queueRows=()=>[...$('install-queue-list').children];
+const queueCurrent=()=>$('install-queue-list').querySelector('[aria-current=step]');
+const assertNoQueueWrites=()=>{assert.equal(allCommitCalls.length,queueCommits);for(const rel of queueRels)assert.equal(fs.existsSync(path.join(game,rel)),false);};
+await wait(()=>queueRows().length===4&&!$('install-analyze').disabled);
+assert.deepEqual(browseCalls.at(-1),{kind:'files'});
+assert.deepEqual(queueRows().map(li=>li.firstChild.textContent),queuePaths);
+assert.equal(queueFocus,queuePaths[0]);assert.equal(queueCurrent().getAttribute('tabindex'),'-1');
+assert.equal($('install-queue-status').getAttribute('role'),'status');
+for(const [id,name] of [['retry','Retry preview'],['skip','Skip current package'],['cancel','Cancel queue']])assert.equal($(`install-queue-${id}`).textContent,name);
+assert.equal(previewCalls.length,queuePreviews);assertNoQueueWrites();
+set('install-source',queuePaths[3]);fire($('install-source'),'input');
+assert.equal($('install-source').value,queuePaths[0],'active package is not replaceable via path input');
+
+// Skip a running preview, then deliver its stale plan: no other preview or commit may run first.
+let lateRelease,lateToken,failRetry=true;
+previewOverride=async body=>{
+  if(body.source===queuePaths[0]){
+    const plan=installFixture(body.source,'Late stale plan');lateToken=plan.token;
+    await new Promise(resolve=>{lateRelease=resolve;});return jsonReply(200,{ok:true,plan});
+  }
+  if(body.source===queuePaths[1]&&failRetry){failRetry=false;return jsonReply(400,{ok:false,error:'Synthetic archive cannot be read.'});}
+};
+chooseOption($('install-key-select'),'k:'+dummyKeyId);fire($('install-key-select'),'change');
+set('install-target','Assets/Unused/Synthetic');set('install-wrapper','synthetic-wrapper');chooseOption($('install-encoding'),'cp1252');
+click($('install-analyze'));await wait(()=>lateRelease);
+assert.equal(previewCalls.at(-1).key_id,dummyKeyId);assert.equal(previewCalls.at(-1).update_mod_id,undefined);
+assert.equal(previewCalls.at(-1).overrides.strip_prefix,'synthetic-wrapper');
+click($('install-queue-skip'));assert.match(queueRows()[0].textContent,/Skipped/);assert.equal(queueFocus,queuePaths[1]);
+click($('install-analyze'));assert.equal(previewCalls.length,queuePreviews+1);
+assert.equal(selVal($('install-key-select')),'');assert.equal($('install-password').value,'');
+for(const id of ['install-target','install-wrapper'])assert.equal($(id).value,'');
+assert.equal(selVal($('install-encoding')),'');
+lateRelease();await wait(()=>discardCalls.includes(lateToken)&&!$('install-analyze').disabled);
+assert.equal(document.querySelector('[data-act=commit]'),null);assertNoQueueWrites();
+
+// Failed analysis requires a new preview and another explicit confirmation; a duplicate click is inert.
+click($('install-analyze'));await wait(()=>!$('install-queue-retry').disabled);
+assert.match(queueRows()[1].textContent,/Preview failed/);assert.match($('install-progress').textContent,/Synthetic archive/);
+const cleanPreview=previewCalls.at(-1);
+assert.equal(cleanPreview.source,queuePaths[1]);assert.equal(cleanPreview.expected_sha256,'');assert.equal(cleanPreview.update_mod_id,undefined);
+assert.equal(cleanPreview.key_id,undefined);assert.equal(cleanPreview.password,'');
+assert.deepEqual(cleanPreview.overrides,{asset_root:'',strip_prefix:'',zip_encoding:''});
+click($('install-analyze'));assert.equal(previewCalls.length,queuePreviews+2);
+click($('install-queue-retry'));
+await wait(()=>document.querySelector('[data-act=commit]')&&!$('install-analyze').disabled);
+assert.equal(previewCalls.length,queuePreviews+3);assertNoQueueWrites();
+assert.equal(queueFocus,'install-preview-title');
+const retryPlan=previewTokens.at(-1),retryButton=document.querySelector('[data-act=commit]');
+click(retryButton);click(retryButton);
+await wait(()=>queueCurrent()?.textContent.startsWith(queuePaths[2]));
+assert.equal(allCommitCalls.length,queueCommits+1);assert.equal(allCommitCalls.at(-1).token,retryPlan);
+assert.equal(allCommitCalls.at(-1).key_id,null);assert.match(queueRows()[1].textContent,/Installed/);
+assert.equal(fs.readFileSync(path.join(game,queueRels[1]),'utf8'),'queue-1');
+
+// An option edit invalidates a live plan even if the old button receives a synthetic click.
+click($('install-analyze'));await wait(()=>document.querySelector('[data-act=commit]'));
+const oldConfirmButton=document.querySelector('[data-act=commit]'),oldConfirmPlan=previewTokens.at(-1);
+set('install-wrapper','different-wrapper');fire($('install-wrapper'),'input');click(oldConfirmButton);
+await wait(()=>discardCalls.includes(oldConfirmPlan));assert.equal(allCommitCalls.length,queueCommits+1);
+set('install-wrapper','');fire($('install-wrapper'),'input');click($('install-analyze'));
+await wait(()=>document.querySelector('[data-act=commit]')&&!$('install-analyze').disabled);
+assert.notEqual(previewTokens.at(-1),oldConfirmPlan);
+let releaseQueueCommit;const heldToken=previewTokens.at(-1);
+commitOverride=async body=>{if(body.token===heldToken)await new Promise(resolve=>{releaseQueueCommit=resolve;});};
+click(document.querySelector('[data-act=commit]'));await wait(()=>releaseQueueCommit);
+click($('install-queue-cancel'));
+assert.match($('install-queue-status').textContent,/confirmed install is still in progress/);
+assert.match(queueRows()[3].textContent,/Cancelled \/ not attempted/);
+assert.equal(fs.existsSync(path.join(game,queueRels[2])),false);
+releaseQueueCommit();await wait(()=>!queueCurrent()&&/Remaining packages cancelled/.test($('install-queue-status').textContent));
+assert.equal(allCommitCalls.length,queueCommits+2);assert.match(queueRows()[2].textContent,/Installed/);
+assert.equal(fs.readFileSync(path.join(game,queueRels[2]),'utf8'),'queue-2');
+assert.equal(fs.existsSync(path.join(game,queueRels[0])),false);assert.equal(fs.existsSync(path.join(game,queueRels[3])),false);
+assert.equal(previewCalls.slice(queuePreviews).filter(body=>body.source===queuePaths[3]).length,0);
+assert.deepEqual(diagnosticCalls.filter(call=>call.method==='POST').map(call=>call.body),[{event:'queue_skip'},{event:'queue_cancel'}]);
+previewOverride=commitOverride=null;
+
+// Activity keeps its existing table; diagnostic view and explicit download use the same projection.
+await goTab('activity');await wait(()=>!$('diagnostics-download').disabled&&/Queue retry|Queue confirm/.test($('activity-body').textContent));
+const realDiagnostic=JSON.parse($('diagnostics-log').textContent);
+assert.equal(realDiagnostic.version,'0.7.0');
+assert.deepEqual(realDiagnostic.events.filter(row=>row.event.startsWith('queue_')).map(row=>row.event).sort(),['queue_cancel','queue_skip']);
+assert(realDiagnostic.events.some(row=>row.event==='preview'&&row.outcome==='ok'));
+const cleanEvent={time:'2026-12-26T14:11:00Z',event:'preview',outcome:'failed',reason:'archive_password_required'};
+const privateMarker='<synthetic-private-path>';const privateURL='https://synthetic.invalid/private';
+diagnosticReply={ok:true,version:'0.7.0',events:[{...cleanEvent,path:queuePaths[0],password:'SYNTHETIC-DIAG-PASSWORD',header:'X-SYNTHETIC-HEADER',exception:privateMarker,url:privateURL},{...cleanEvent,event:'not_allowlisted'},{...cleanEvent,outcome:privateMarker},{...cleanEvent,time:privateURL},{...cleanEvent,reason:'untrusted-raw-tool-error'}],extra:privateMarker};
+click($('diagnostics-refresh'));await wait(()=>$('diagnostics-status').textContent==='1 diagnostic event.');
+assert.equal(downloadClicks.length,0);assert.equal(downloadBlobs.length,0);
+const logText=$('diagnostics-log').textContent;
+assert.deepEqual(JSON.parse(logText),{ok:true,version:'0.7.0',events:[cleanEvent]});
+assert.match($('activity-body').textContent,/Queue retry|Queue confirm/);
+for(const marker of [queuePaths[0],'SYNTHETIC-DIAG-PASSWORD','X-SYNTHETIC-HEADER',privateMarker,privateURL,'untrusted-raw-tool-error'])assert(!logText.includes(marker));
+click($('diagnostics-download'));assert.deepEqual(downloadClicks,[{href:'blob:synthetic/1',name:'tsc-diagnostics.json'}]);
+assert.equal(downloadBlobs[0].type,'application/json');assert.equal(await downloadBlobs[0].text(),logText);
+diagnosticReply={ok:true,version:'0.7.0',events:Array.from({length:204},(_,i)=>({...cleanEvent,time:new Date(Date.UTC(2026,11,26,14,0,i)).toISOString()}))};
+click($('diagnostics-refresh'));await wait(()=>$('diagnostics-status').textContent==='200 diagnostic events.');
+const cappedLog=$('diagnostics-log').textContent;
+assert.deepEqual(JSON.parse(cappedLog).events,diagnosticReply.events.slice(-200));assert(Buffer.byteLength(cappedLog)<=64*1024);
+diagnosticReply={ok:true,version:'0.7.0',events:[]};
+click($('diagnostics-refresh'));await wait(()=>$('diagnostics-status').textContent==='No diagnostic events recorded.');
+assert.deepEqual(JSON.parse($('diagnostics-log').textContent),diagnosticReply);assert.equal(downloadClicks.length,1);
+// Cancellation before confirmation also discards a late plan and never writes a file.
+await goTab('install');browseReply=[queuePaths[0],queuePaths[3]];click($('install-browse'));
+await wait(()=>queueCurrent()?.textContent.startsWith(queuePaths[0])&&!$('install-analyze').disabled);
+const countsBeforeCancel=[allCommitCalls.length,previewCalls.length];
+let cancelRelease,cancelToken;
+previewOverride=async body=>{
+  const plan=installFixture(body.source,'Cancelled late plan');cancelToken=plan.token;
+  await new Promise(resolve=>{cancelRelease=resolve;});return jsonReply(200,{ok:true,plan});
+};
+set('install-password','SYNTHETIC-CANCEL-PASSWORD');click($('install-analyze'));await wait(()=>cancelRelease);
+assert.equal($('install-password').value,'');
+click($('install-queue-cancel'));assert.match($('install-queue-status').textContent,/Queue cancelled/);
+assert.equal(queueCurrent(),null);assert.equal($('install-source').value,'');
+cancelRelease();await wait(()=>discardCalls.includes(cancelToken)&&!$('install-analyze').disabled);
+assert.equal(document.querySelector('[data-act=commit]'),null);
+assert.equal(allCommitCalls.length,countsBeforeCancel[0]);assert.equal(previewCalls.length,countsBeforeCancel[1]+1);
+assert.equal(fs.existsSync(path.join(game,queueRels[0])),false);assert.equal(fs.existsSync(path.join(game,queueRels[3])),false);
+
+// Simulate expiry by discarding real preview tokens, then confirm each stale
+// preview once. Only the server's definitive no-write rejection is retryable.
+const expiredRels=['Try again','Skip after expiry','Unattempted'].map(name=>`Assets/Expired/${name}.bin`);
+const expiredPaths=expiredRels.map((rel,i)=>mkPack(`Expiry ${i}`,rel,`expiry-${i}`));
+const localApi=(endpoint,body)=>realFetch(new URL(`/api/${endpoint}`,url),body===undefined?{headers:{'X-TSC-Local':'1'}}:{method:'POST',headers:{'X-TSC-Local':'1','Content-Type':'application/json'},body:JSON.stringify(body)});
+const installedSnapshot=async()=>{const response=await localApi('mods?removed=1');assert.equal(response.status,200);return (await response.json()).mods;};
+previewOverride=null;browseReply=expiredPaths;click($('install-browse'));
+await wait(()=>queueCurrent()?.textContent.startsWith(expiredPaths[0])&&!$('install-analyze').disabled);
+const expireAndConfirm=async index=>{
+  const before=await installedSnapshot(),previewCount=previewCalls.length,commitCount=allCommitCalls.length;
+  click($('install-analyze'));await wait(()=>document.querySelector('[data-act=commit]'));
+  const token=previewTokens.at(-1),discarded=await localApi('install/discard',{token});assert.equal(discarded.status,200);
+  let reply;
+  commitOverride=async body=>{
+    const response=await localApi('install/commit',body);reply={status:response.status,body:await response.clone().json()};return response;
+  };
+  click(document.querySelector('[data-act=commit]'));
+  await wait(()=>reply&&!$('install-progress').textContent.startsWith('Installing'));
+  commitOverride=null;
+  assert.equal(reply.status,404);
+  assert.deepEqual(await installedSnapshot(),before,'the expired commit must not change the installed-mod DB');
+  assert.equal(fs.existsSync(path.join(game,expiredRels[index])),false);
+  assert.equal(allCommitCalls.length,commitCount+1);assert.equal(allCommitCalls.at(-1).token,token);
+  assert.equal(previewCalls.length,previewCount+1);assert.equal(document.querySelector('[data-act=commit]'),null);
+  assert(queueCurrent()?.textContent.startsWith(expiredPaths[index]),'the failed item must remain active');
+  assert.equal($('install-queue-retry').disabled,false);assert.equal($('install-queue-skip').disabled,false);
+  assert.equal(reply.body.ok,false);assert.equal(reply.body.code,'install_plan_unavailable');
+  assert.match($('install-queue-status').textContent,/expired|unavailable/i);
+  return {token,previewCount,commitCount};
+};
+const expired=await expireAndConfirm(0);
+click($('install-queue-retry'));await wait(()=>document.querySelector('[data-act=commit]'));
+assert.notEqual(previewTokens.at(-1),expired.token);assert.equal(previewCalls.length,expired.previewCount+2);
+assert.equal(allCommitCalls.length,expired.commitCount+1);assert.equal(fs.existsSync(path.join(game,expiredRels[0])),false);
+click(document.querySelector('[data-act=commit]'));
+await wait(()=>queueCurrent()?.textContent.startsWith(expiredPaths[1]));
+assert.equal(allCommitCalls.length,expired.commitCount+2);assert.equal(fs.readFileSync(path.join(game,expiredRels[0]),'utf8'),'expiry-0');
+const skipExpired=await expireAndConfirm(1);
+click($('install-queue-skip'));await wait(()=>queueCurrent()?.textContent.startsWith(expiredPaths[2]));
+assert.match(queueRows()[1].textContent,/Skipped/);assert.equal(allCommitCalls.length,skipExpired.commitCount+1);
+assert.equal(previewCalls.length,skipExpired.previewCount+1);assert.equal(fs.existsSync(path.join(game,expiredRels[1])),false);
+click($('install-queue-cancel'));
+
+// The single-file form can analyse the same source again without an automatic install.
+set('install-source',expiredPaths[1]);fire($('install-source'),'input');click($('install-analyze'));
+await wait(()=>document.querySelector('[data-act=commit]'));
+const singleExpiredToken=previewTokens.at(-1),singleCommitCount=allCommitCalls.length,singlePreviewCount=previewCalls.length;
+assert.equal((await localApi('install/discard',{token:singleExpiredToken})).status,200);
+click(document.querySelector('[data-act=commit]'));
+await wait(()=>/No files were installed\. Analyse the package again/.test($('install-result').textContent)&&!$('install-analyze').disabled);
+assert.equal(allCommitCalls.length,singleCommitCount+1);assert.equal(previewCalls.length,singlePreviewCount);
+assert.equal($('install-source').value,expiredPaths[1]);assert.equal(fs.existsSync(path.join(game,expiredRels[1])),false);
+click($('install-analyze'));await wait(()=>document.querySelector('[data-act=commit]'));
+assert.notEqual(previewTokens.at(-1),singleExpiredToken);assert.equal(allCommitCalls.length,singleCommitCount+1);
+
+// Identical prose and HTTP status without the fixed code remain uncertain.
+const generic404Rel='Assets/Expired/Generic404.bin',generic404Path=mkPack('Generic 404',generic404Rel,'not committed');
+browseReply=[generic404Path,expiredPaths[2]];click($('install-browse'));
+await wait(()=>queueCurrent()?.textContent.startsWith(generic404Path)&&!$('install-analyze').disabled);
+click($('install-analyze'));await wait(()=>document.querySelector('[data-act=commit]'));
+const genericCommitCount=allCommitCalls.length,genericPreviewCount=previewCalls.length;
+commitOverride=async()=>jsonReply(404,{ok:false,error:'Install plan expired or not found; analyse the package again.'});
+click(document.querySelector('[data-act=commit]'));
+await wait(()=>!queueCurrent()&&/No automatic retry/.test($('install-queue-status').textContent));
+commitOverride=null;
+assert.equal(allCommitCalls.length,genericCommitCount+1);assert.equal(previewCalls.length,genericPreviewCount);
+assert.equal($('install-queue-retry').disabled,true);assert.equal($('install-queue-skip').disabled,true);
+assert.equal(fs.existsSync(path.join(game,generic404Rel)),false);
+
+// A replayed response cannot become a new confirmation, and a transport failure
+// after a real commit stops the queue without retrying or offering a second commit.
+const uncertainRel='Assets/Queue/Uncertain.bin',uncertainPath=mkPack('Queue uncertain',uncertainRel,'queue-uncertain');
+browseReply=[uncertainPath,queuePaths[3]];click($('install-browse'));
+await wait(()=>queueCurrent()?.textContent.startsWith(uncertainPath)&&!$('install-analyze').disabled);
+previewOverride=async body=>jsonReply(200,{ok:true,plan:{...installFixture(body.source,'Duplicate old token'),token:cancelToken}});
+click($('install-analyze'));await wait(()=>!$('install-queue-retry').disabled);
+assert.equal(document.querySelector('[data-act=commit]'),null);
+assert.match($('install-progress').textContent,/previously used preview/);
+previewOverride=null;click($('install-queue-retry'));await wait(()=>document.querySelector('[data-act=commit]'));
+const uncertainToken=previewTokens.at(-1),countsBeforeUncertain=[allCommitCalls.length,previewCalls.length];
+commitOverride=async body=>{
+  if(body.token!==uncertainToken)return;
+  const r=await realFetch(new URL('/api/install/commit',url),{method:'POST',headers:{'X-TSC-Local':'1','Content-Type':'application/json'},body:JSON.stringify(body)});
+  assert.equal(r.status,200);await r.json();throw Error('Deliberately dropped response after commit');
+};
+click(document.querySelector('[data-act=commit]'));
+await wait(()=>!queueCurrent()&&/No automatic retry/.test($('install-queue-status').textContent));
+assert.equal(allCommitCalls.length,countsBeforeUncertain[0]+1);assert.equal(previewCalls.length,countsBeforeUncertain[1]);
+assert.match(queueRows()[0].textContent,/Check install result/);assert.match(queueRows()[1].textContent,/Cancelled \/ not attempted/);
+assert.equal(fs.readFileSync(path.join(game,uncertainRel),'utf8'),'queue-uncertain');
+set('install-source',uncertainPath);fire($('install-source'),'input');click($('install-analyze'));
+await wait(()=>$('toasts').textContent.includes('previous install may have changed files'));
+assert.equal(previewCalls.length,countsBeforeUncertain[1]);assert.equal(allCommitCalls.length,countsBeforeUncertain[0]+1);
+
+// Tracked publish reviews go through the real local API, using an installed synthetic fixture.
+// All publish requests are intercepted; no remote upload or reservation is possible here.
+const trackedRequests=kind=>hubCalls.filter(x=>x.kind===kind);
+const uploadCount=()=>trackedRequests('upload').length+trackedRequests('tracked-upload').length;
+const initialUploads=uploadCount(),initialReviews=trackedRequests('tracked-preview').length;
+let trackedTitleFocused=false;
+let trackedFocus=null;
+Object.defineProperty(document,'activeElement',{configurable:true,get:()=>trackedFocus});
+$('hub-tracked-title').focus=()=>{trackedTitleFocused=true;};
+$('hub-tracked-status').focus=function(){trackedFocus=this;};
+const trackedHeadingProto=Object.getPrototypeOf(document.createElement('h3'));
+const previousTrackedHeadingFocus=trackedHeadingProto.focus;
+trackedHeadingProto.focus=function(){if(this.id==='hub-tracked-review-title')trackedFocus=this;return previousTrackedHeadingFocus.call(this);};
+const openTrackedDetails=async()=>{
+  await goTab('mods');
+  await wait(()=>[...$('mods-body').querySelectorAll('tr')].some(row=>row.textContent.includes('Queue retry')));
+  const row=[...$('mods-body').querySelectorAll('tr')].find(row=>row.textContent.includes('Queue retry'));
+  click(row.querySelector('[data-act=detail]'));
+  await wait(()=>$('modal-body').querySelector('[data-act=publish-tracked]'));
+  return $('modal-body').querySelector('[data-act=publish-tracked]');
+};
+const startTrackedReview=async()=>{
+  const button=await openTrackedDetails();
+  assert.equal(button.textContent,'Upload to Hub');
+  trackedTitleFocused=false;
+  click(button);
+  await wait(()=>$('tab-hub').classList.contains('active')&&$('hub-mode-publish').getAttribute('aria-pressed')==='true');
+  assert($('modal').classList.contains('hidden'));
+  assert(trackedTitleFocused,'opening a tracked review moves focus to its heading');
+};
+const readyTracked=()=>wait(()=>$('hub-tracked-rights')&&/Review ready/.test($('hub-tracked-status').textContent));
+const checkRights=()=>{const rights=$('hub-tracked-rights');rights.checked=true;fire(rights,'change');};
+
+// Missing configuration does not even request a review.
+await startTrackedReview();
+assert.match($('hub-tracked-status').textContent,/Configure and save/);
+assert.equal(trackedRequests('tracked-preview').length,initialReviews);assert.equal(uploadCount(),initialUploads);
+assert.equal($('hub-tracked-retry').disabled,true);
+set('hub-url','http://hub.test:8088');set('hub-token','SYNTHETIC-HUB-FIXTURE');click($('hub-save'));
+await wait(()=>$('hub-status-pill').textContent==='Configured'&&!$('hub-tracked-retry').disabled);
+assert.equal(uploadCount(),initialUploads);
+click($('hub-tracked-retry'));await readyTracked();
+const trackedId=trackedRequests('tracked-preview').at(-1).body.mod_id;assert(Number.isSafeInteger(trackedId)&&trackedId>0);
+assert.deepEqual(trackedRequests('tracked-preview').at(-1).body,{mod_id:trackedId});
+assert.match($('hub-tracked-review').textContent,/Queue retry/);
+assert.match($('hub-tracked-review').textContent,/hub\.test:8088/);
+assert.match($('hub-tracked-review').textContent,/Tracked files1/);
+assert.match($('hub-tracked-review').textContent,/Total file size7 B/);
+assert.match($('hub-tracked-review').textContent,/may be able to download/);
+assert.deepEqual([...$('hub-tracked-review').querySelectorAll('li')].map(li=>li.textContent),[queueRels[1]]);
+assert.equal($('hub-tracked-status').getAttribute('role'),'status');
+assert.equal($('hub-tracked-upload').disabled,true);click($('hub-tracked-upload'));assert.equal(uploadCount(),initialUploads);
+checkRights();assert.equal($('hub-tracked-upload').disabled,false);
+click($('hub-tracked-cancel'));assert.match($('hub-tracked-status').textContent,/Nothing was uploaded/);
+assert.equal($('hub-tracked-rights'),null);assert.equal(uploadCount(),initialUploads);
+
+// Switching away before a late review response resolves invalidates that response.
+let releaseTrackedReview;
+trackedPreviewOverride=async response=>{await new Promise(resolve=>{releaseTrackedReview=resolve;});return response;};
+await startTrackedReview();await wait(()=>releaseTrackedReview);
+click($('hub-mode-browse'));assert($('hub-publish-view').classList.contains('hidden'));
+releaseTrackedReview();trackedPreviewOverride=null;await new Promise(resolve=>setTimeout(resolve,20));
+click($('hub-mode-publish'));assert.equal($('hub-tracked-rights'),null);
+assert.equal(uploadCount(),initialUploads);
+
+// Saving a new destination invalidates even a checked review and requires renewed rights.
+await startTrackedReview();await readyTracked();checkRights();
+set('hub-url','http://other-hub.test:8090');click($('hub-save'));
+await wait(()=>$('hub-destination').textContent==='Destination: other-hub.test:8090');
+assert.equal($('hub-tracked-rights'),null);click($('hub-tracked-upload'));assert.equal(uploadCount(),initialUploads);
+let releaseRetryReview;
+trackedPreviewOverride=async response=>{await new Promise(resolve=>{releaseRetryReview=resolve;});return response;};
+click($('hub-tracked-retry'));await wait(()=>releaseRetryReview);
+assert.equal(document.activeElement,$('hub-tracked-status'),'Review again focuses the loading status');
+releaseRetryReview();await readyTracked();trackedPreviewOverride=null;
+const readyReviewTitle=$('hub-tracked-review-title');
+assert(readyReviewTitle,'ready review has a focusable heading');assert.equal(readyReviewTitle.getAttribute('tabindex'),'-1');
+assert.equal(document.activeElement,readyReviewTitle,'ready review restores focus before the consent checkbox');
+const descendants=[...$('hub-publish-view').querySelectorAll('*')];
+assert(descendants.indexOf(readyReviewTitle)<descendants.indexOf($('hub-tracked-rights')));
+assert(descendants.indexOf($('hub-tracked-rights'))<descendants.indexOf($('hub-tracked-upload')));
+click($('hub-tracked-upload'));assert.equal(uploadCount(),initialUploads);
+assert.match($('hub-tracked-review').textContent,/other-hub\.test:8090/);assert.equal(!!$('hub-tracked-rights').checked,false);
+checkRights();clockOffset=301_000;click($('hub-tracked-upload'));clockOffset=0;
+assert.match($('hub-tracked-status').textContent,/expired/);assert.equal(uploadCount(),initialUploads);
+
+// Backend stale/transfer errors require a new review, not a replay, even if the user double-clicks.
+let releaseTrackedUpload;
+trackedUploadOverride=async()=>{await new Promise(resolve=>{releaseTrackedUpload=resolve;});return jsonReply(409,{ok:false,error:'Tracked files changed after the review.'});};
+releaseRetryReview=null;
+trackedPreviewOverride=async response=>{await new Promise(resolve=>{releaseRetryReview=resolve;});return response;};
+click($('hub-tracked-retry'));await wait(()=>releaseRetryReview);
+trackedFocus=$('hub-mode-publish');releaseRetryReview();await readyTracked();trackedPreviewOverride=null;
+assert.equal(document.activeElement,$('hub-mode-publish'),'ready review does not steal focus when the user moved it');
+click($('hub-tracked-upload'));assert.equal(uploadCount(),initialUploads);checkRights();
+click($('hub-tracked-upload'));click($('hub-tracked-upload'));await wait(()=>releaseTrackedUpload);
+assert.equal(uploadCount(),initialUploads+1);assert($('hub-tracked-cancel').classList.contains('hidden'));
+assert.deepEqual(Object.keys(trackedRequests('tracked-upload').at(-1).body).sort(),['confirm_rights','review_id']);
+const refusedReviewId=trackedRequests('tracked-upload').at(-1).body.review_id;assert.match(refusedReviewId,/^[a-f0-9]{32}$/);
+assert.equal(trackedRequests('tracked-upload').at(-1).body.confirm_rights,true);
+releaseTrackedUpload();await wait(()=>/Tracked files changed/.test($('hub-tracked-status').textContent));
+assert.equal($('hub-tracked-rights'),null);click($('hub-tracked-upload'));assert.equal(uploadCount(),initialUploads+1);
+
+trackedUploadOverride=async()=>jsonReply(201,{ok:true,mod:{id:19,name:'Queue retry',state:'ready'}});
+click($('hub-tracked-retry'));await readyTracked();assert.equal(!!$('hub-tracked-rights').checked,false);
+checkRights();click($('hub-tracked-upload'));click($('hub-tracked-upload'));
+await wait(()=>/Uploaded Queue retry to the Hub/.test($('hub-tracked-status').textContent));
+assert.equal(uploadCount(),initialUploads+2);assert.notEqual(trackedRequests('tracked-upload').at(-1).body.review_id,refusedReviewId);
+assert.equal($('hub-tracked-rights'),null);assert($('hub-tracked-review').classList.contains('hidden'));
+assert.equal(fs.readFileSync(path.join(game,queueRels[1]),'utf8'),'queue-1');
+console.log('DOM/API smoke passed: all eleven tabs; existing single-file, update, stored-key, settings and Fresh Start flows; queue races, cancellation, confirmed preview expiry vs. uncertain commit, writes and credential isolation; diagnostics allowlist and explicit download; Hub Browse / Install vs Publish, raw upload, and tracked review, consent, expiry, destination changes and duplicate prevention. Not a browser rendering test.');
 }finally{server.kill();fs.rmSync(tmp,{recursive:true,force:true});}})().catch(e=>{console.error(e);process.exit(1);});

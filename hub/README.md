@@ -1,6 +1,6 @@
 # TSC Mod Hub
 
-The optional central package library for TSC Mod Manager, version 0.6.0. It is
+The optional central package library for TSC Mod Manager. It is
 a standalone Python standard-library service with its **own** SQLite database
 and package directory. It never opens, migrates or changes the local manager
 database, and the manager never opens the hub database. Only the localisation
@@ -21,7 +21,7 @@ same token directly, for that tab only.
 - `../tscmod/hub.py` — client used by the local manager.
 - `../tscmod/server.py` — local proxy and install endpoints.
 
-Out of scope for 0.6.0: cloud sync, automatic upload of all local mods,
+Out of scope: cloud sync, automatic upload of all local mods,
 multi-user accounts or ACLs, LDAP/OIDC, deleting or editing hub mods,
 automatic dependency discovery from package contents, package signing, and
 TLS termination or certificate management inside the app.
@@ -38,81 +38,151 @@ TLS termination or certificate management inside the app.
 
 ## Deploy on TrueNAS/HexOS
 
-The Compose file builds from the repository root and needs the `hub/`,
-`tscmod/__init__.py` and `tscmod/localisation.py` paths. Put the repository or
-release archive on the NAS before starting.
+This pull-only Custom App targets `ghcr.io/mathijstak/tscmod-hub:0.7.0`.
+The tag is **not available before the matching 0.7.0 release is published**.
+Once released, no repository, Dockerfile or build step is needed. For an
+immutable pin, replace the image reference with
+`ghcr.io/mathijstak/tscmod-hub@sha256:<published-image-digest>` using the
+digest from that release, not the checksum of the manager ZIP.
 
-### 1. Create the dataset
+### 1. Create a dedicated local dataset
 
-Create a local dataset such as `/mnt/tank/apps/tscmod-hub`. Apps datasets
-normally use uid/gid `568:568`; if you use another owner, set `PUID`/`PGID`
-accordingly. The directory must be writable by the container user.
+In TrueNAS **Datasets**, create a dataset such as `tank/apps/tscmod-hub`.
+`tank` is a fictional pool. In the YAML below, replace the **entire**
+`source` path with the actual absolute mountpoint shown for your dataset
+(for example `/mnt/tank/apps/tscmod-hub`). Confirm the dataset is mounted
+there before deploying and match the path's exact capitalization; it is
+case-sensitive. Leave `target: /data` unchanged. Use a local ZFS dataset,
+not an SMB or NFS mount: SQLite WAL locking is not reliable on network
+filesystems.
+
+The app runs as non-root UID:GID `568:568`. On a new, empty, dedicated POSIX
+dataset, set its owner and group to the identities with IDs `568:568` and
+give only the owner read/write/traverse (`0700`). On an ACL-managed dataset,
+instead grant the matching app identity read, write and traverse, inherited
+by Hub files and directories where applicable; it needs to create and
+remove files under `/data`. Ensure that identity can traverse parent
+directories where required (traverse only, not list or write). Modify only
+the intended dataset and any necessary targeted parent traversal grants.
+Do not apply recursive `chown`/`chmod`, replace existing shared ACLs, run the
+container as root, or make the dataset world-writable.
+
+### 2. Install via YAML
+
+In the TrueNAS web UI, go to **Apps → Discover Apps → ⋮ → Install via YAML**
+(menu labels and location vary by version) and name the app `tscmod-hub`.
+For a HexOS-managed host, use the underlying TrueNAS Apps UI. This installs
+a custom app in TrueNAS's **Installed Applications** view; it does not add
+the Hub to the curated HexOS app catalog.
+
+Generate the bearer token locally in a private terminal with
+`openssl rand -hex 32`. In the local install editor, replace the entire
+`REPLACE WITH LOCAL SECRET` value with the generated token before saving.
+The placeholder deliberately contains spaces and is not a valid token. Keep
+the real YAML/config private; do not commit or share it, include it in logs,
+screenshots or support bundles, or put the token in a URL. A NAS administrator
+can see container environment values; don't share rendered Compose config
+or full container inspection output.
+
+```yaml
+services:
+  hub:
+    image: ghcr.io/mathijstak/tscmod-hub:0.7.0
+    user: "568:568"
+    environment:
+      TSCMM_HUB_TOKEN: "REPLACE WITH LOCAL SECRET"
+      TSCMM_HUB_DATA_DIR: /data
+      TSCMM_HUB_HOST: 0.0.0.0
+      TSCMM_HUB_PORT: "8080"
+    ports:
+      - "8088:8080"
+    volumes:
+      - type: bind
+        source: /mnt/tank/apps/tscmod-hub
+        target: /data
+        read_only: false
+        bind:
+          create_host_path: false
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+```
+
+The left port (`8088`) is on the NAS. If it is already in use, change only
+the left side and use that host port in your browser and checks. Leave the
+container port and `TSCMM_HUB_PORT` at `8080`. The port mapping serves plain
+HTTP; restrict access to a trusted LAN/VPN or use a TLS-terminating reverse
+proxy without exposing the backend to the internet. The long bind syntax
+refuses to create a missing host directory if you mistype the mountpoint.
+
+### 3. Verify startup and access
+
+Open the installed app's container status and logs. Wait for the container
+to report **healthy**; its image checks `http://127.0.0.1:8080/healthz`.
+Look for a startup line indicating the service is listening. If it exits,
+look for a missing/invalid `TSCMM_HUB_TOKEN`, an unwritable `/data`, or an
+invalid bind host/port. If it never starts, check deployment events for a
+missing bind source, image pull failure or an already allocated host port;
+these may not appear in the Hub logs. Inspect logs locally and redact
+anything sensitive before sharing.
+
+From a trusted client, replace `nas.example` with your NAS hostname (and
+`8088` if changed):
 
 ```sh
-sudo mkdir -p /mnt/tank/apps/tscmod-hub
-sudo chown -R 568:568 /mnt/tank/apps/tscmod-hub
-sudo chmod 770 /mnt/tank/apps/tscmod-hub
+curl -sS -i http://nas.example:8088/healthz
+curl -sS -o /dev/null -w '%{http_code}\n' http://nas.example:8088/api/health
 ```
 
-Do not point this at an SMB/NFS mount. A local ZFS dataset is the supported
-layout.
+Expect HTTP `200` with a body of `{"ok": true}` from `/healthz`, and `401`
+from `/api/health` without a token. The root path `/` serves the public
+sign-in page, so it is **not** the `401` test. To check authenticated access
+without putting the token in a command, open `http://nas.example:8088/` on
+the trusted network, enter the token in the sign-in form and confirm the
+mod list loads (it may be empty on first start).
 
-### 2. Configure the environment
+The read/write bind keeps `hub.db` and `packages/` on the dataset through
+container restarts or replacements. Keep the same mount during upgrades
+and do not delete the dataset when removing the app. This runbook has not
+been live-tested on TrueNAS/HexOS.
 
-From the repository root:
+### Docker Compose alternative (pull only)
+
+On a Docker host with Compose v2, save the same YAML as `hub-compose.yml`
+in a private directory outside the repository, readable only by the local
+operator. Replace the mountpoint and token as above, and run after release:
 
 ```sh
-cp hub/.env.example .env
-openssl rand -hex 32
+docker compose -f hub-compose.yml pull hub
+docker compose -f hub-compose.yml up -d --no-build hub
+docker compose -f hub-compose.yml ps hub
+docker compose -f hub-compose.yml logs --tail=50 hub
 ```
 
-Paste the generated value into `TSCMM_HUB_TOKEN` in `.env`. Set the dataset
-path and, if needed, the host port:
+Use the same health and sign-in checks. This is an alternative to the Apps
+UI, not a second deployment to run alongside it on the same dataset.
 
-```dotenv
-TSCMM_HUB_TOKEN=<output of openssl rand -hex 32>
-TSCMM_HUB_DATA=/mnt/tank/apps/tscmod-hub
-TSCMM_HUB_PORT=8088
-TSCMM_HUB_MAX_UPLOAD_MB=2048
-PUID=568
-PGID=568
-```
-
-`.env` is ignored by git and by the Docker build context. Never commit it or
-paste the token into a URL, chat, screenshot or support bundle.
-
-### 3. Start and check
+If you already have the repository, its [`docker-compose.yml`](../docker-compose.yml)
+also pulls `ghcr.io/mathijstak/tscmod-hub:0.7.0`. After release, copy
+`hub/.env.example` to `.env` in the repository root, keep it readable only by
+the local operator, and set `TSCMM_HUB_TOKEN` to your generated secret and
+`TSCMM_HUB_DATA` to the existing absolute dataset mountpoint. This file uses
+short bind syntax, so verify the exact mountpoint yourself before starting.
+`TSCMM_HUB_PORT` is the host port (default `8088`); `PUID`/`PGID` default
+to `568:568` and must match your dataset permissions. Do not share `.env`
+or rendered configuration. From the repository root:
 
 ```sh
-docker compose up -d --build
-docker compose ps
-docker compose logs -f hub
-curl http://127.0.0.1:8088/healthz
+docker compose config --quiet
+docker compose pull hub
+docker compose up -d --no-build hub
+docker compose ps hub
 ```
-
-The host port is `${TSCMM_HUB_PORT:-8088}`; the container always listens on
-8080. Open `http://<nas-address>:8088/`, sign in with the token, and confirm
-the read-only mod list appears. A healthy service logs a listening line and
-the health check reaches `/healthz`; startup errors are plain and never print
-the token.
-
-Useful commands:
-
-```sh
-docker compose restart hub          # restart without rebuilding
-docker compose down                 # stop and remove the container
-docker compose build --pull         # rebuild after an upgrade
-docker compose up -d                # start the rebuilt image
-docker compose logs --tail=200 hub  # recent logs
-```
-
-Startup refuses a missing or too-short token, a token with whitespace or
-control characters, an unwritable data directory, or an invalid bind host or
-port.
 
 ## Configuration reference
 
-Compose variables (read from `.env` or the environment):
+Repository Compose variables (read from `.env` or the environment;
+the pull-only YAML above sets container values directly):
 
 | Variable | Default | Purpose |
 |---|---|---|
@@ -152,15 +222,11 @@ filename, size, checksum, parsed name/version, provider, product, category and
 dependency slugs. The database schema is created idempotently, and a restart
 preserves metadata and packages.
 
-For a consistent backup, stop the hub first, then copy the whole dataset:
-
-```sh
-cd /path/to/tsc-modmanager
-docker compose stop hub
-tar czf /path/to/backup/tscmod-hub-$(date +%F).tar.gz \
-  -C /mnt/tank/apps tscmod-hub
-docker compose start hub
-```
+For a consistent backup, stop the installed app in TrueNAS, or use
+`docker compose -f hub-compose.yml stop hub` for the pull-only Compose
+installation. Back up the **whole** dataset at its actual mountpoint,
+then start the app again (`docker compose -f hub-compose.yml start hub`
+for that Compose installation).
 
 Do not copy `hub.db` on its own while the service is running; include the
 `-wal`/`-shm` sidecars or stop the container. Restore by stopping the
@@ -173,9 +239,9 @@ packages and metadata; keep them private.
 - **Token:** required at startup; compared with a constant-time comparison;
   sent only as `Authorization: Bearer …`. Failures return `401` without
   echoing the token. Tokens are never placed in URLs, response bodies, HTML,
-  logs or error messages. To rotate, change `TSCMM_HUB_TOKEN` in `.env` and
-  recreate the container (`docker compose up -d`), then update the manager's
-  saved token.
+  logs or error messages by the Hub. To rotate, change `TSCMM_HUB_TOKEN` in
+  the local app YAML (or `.env` for repository Compose), redeploy/recreate the
+  container, then update the manager's saved token.
 - **Transport:** the app serves plain HTTP and does not terminate TLS. The
   bearer token is therefore cleartext on plain HTTP. Use a trusted LAN or VPN,
   or put a TLS-terminating reverse proxy in front and publish only the proxy.
@@ -203,8 +269,9 @@ packages and metadata; keep them private.
 The browser UI is read-only; the API is not. It has read endpoints plus the
 metadata/package upload used by the manager, and no delete or edit endpoint.
 All `/api/*` calls require `Authorization: Bearer <token>`; a missing or bad
-token gets `401`. `/healthz` is the only public endpoint. JSON request bodies
-are capped at 1 MiB. A mod reference may be its numeric id or slug.
+token gets `401`. The health probe `/healthz` and static sign-in shell are
+public. JSON request bodies are capped at 1 MiB. A mod reference may be its
+numeric id or slug.
 
 | Method and path | Behaviour |
 |---|---|
@@ -264,13 +331,20 @@ are keyboard reachable with visible focus and labelled form fields.
 
 ## Client workflow
 
-1. In the manager, open **Hub**. Enter the URL and token and **Save**. **Test
-   connection** calls the hub health endpoint and reports its version. The
+Starting with **0.7.0**, the local manager separates **Hub → Browse / Install**
+(package list, dependency plans and installs) from **Hub → Publish**
+(upload a local package file, or publish a tracked mod from **Installed
+mods → Details → Upload to Hub**). Optional metadata, localisation and
+dependency fields are collapsed by default. The NAS web page remains
+read-only.
+
+1. In the manager, open **Hub → Connection settings**, enter the URL and
+   token, and choose **Save**. **Test connection** reports the Hub version. The
    token is stored in the local manager database and redacted from settings
    responses; leave the field blank on later saves to keep it. **Forget token**
    clears it and leaves the URL saved.
-2. **Upload a local package** with a local path (not a link), an allowed
-   extension and optional metadata. Dependencies are selected from the current
+2. In **Publish → Upload a local package**, choose a local path (not a link)
+   with an allowed extension. Dependencies are selected from the current
    remote list as hub slugs. The localisation textarea parses as you type and
    shows the resulting name/version before upload. A non-empty parsed name or
    version from that fragment overrides the explicit name/version fields in
@@ -279,8 +353,9 @@ are keyboard reachable with visible focus and labelled form fields.
    is missing, but its plan reports the missing slug and it is not installable
    until that dependency is present. Dependencies are explicit metadata, not
    discovered from package files. Cycles are reported by slug.
-4. Select a mod and **Preview dependency plan**. "Already installed" is based
-   on a local installed mod with the same source SHA-256.
+4. In **Browse / Install**, select a mod and **Preview dependency plan**.
+   "Already installed" is based on a local installed mod with the same
+   source SHA-256.
 5. **Install with dependencies** downloads every planned package to a private
    temp directory, verifies size and SHA-256, then analyses and commits in
    dependency-first order. A package whose SHA-256 matches an installed mod is
@@ -289,6 +364,23 @@ are keyboard reachable with visible focus and labelled form fields.
    at a time (`409` while busy). The temp directory is removed in a `finally`
    block. No local database replacement, cloud sync or automatic upload
    happens.
+
+### Publish a tracked installed mod (0.7.0)
+
+In the local manager, open **Installed mods → Details → Upload to Hub**.
+Review the selected mod, the current Hub destination, and the tracked file
+list, count and total size. Other users with access to that Hub may be able
+to download the package. Confirm you have permission to redistribute the
+files, then separately choose **Upload to Hub**. Reviewing or choosing
+**Cancel review** sends nothing. If the destination changes or the review
+goes stale, choose **Review again**.
+
+The manager builds a temporary ZIP from only the active recorded files. It
+does not scan folders, include untracked files, or reuse the original archive
+or vendor EXE. An incomplete manifest, missing or changed files, or unsafe
+paths (including symlinks or junctions) cause the upload to be refused before
+any transfer. This prevents publishing a different or incomplete package and
+leaves the local install unchanged.
 
 The Hub tab currently sends no key/password override during install. A
 password-protected hub package cannot be installed from that tab yet; the
@@ -392,15 +484,14 @@ Windows Command Prompt: `set "NODE_PATH=C:\path\to\node_modules"`, then
 `node tests\gui-smoke.cjs` and `node tests\gui-smoke-hub.cjs`. Both are
 DOM/API smoke tests, not browser render checks.
 
-Docker checks require a working daemon:
+For a separate development source-build check (not the release install):
 
 ```sh
-docker compose config
-docker build -f hub/Dockerfile -t tscmod-hub:0.6.0 .
+docker build -f hub/Dockerfile -t tscmod-hub:local-test .
 ```
 
-Docker is not installed in this development environment, so these were not
-run here.
+This Docker check was not run for this runbook. A source build does not
+verify that the release image can be pulled from GHCR.
 
 ## Unverified checks
 
@@ -427,15 +518,15 @@ command and result; report a skipped Docker check as unverified.
 | Symptom | Check |
 |---|---|
 | Container exits with a token error | `TSCMM_HUB_TOKEN` is set, at least 16 characters, and has no spaces/control characters. |
-| Container exits with a data-directory error | The dataset path exists, is writable by `PUID`/`PGID`, and is a local filesystem. Run `chown -R 568:568 <dataset>`. |
-| `401 Unauthorized` in the UI | Token mismatch or rotated. Re-enter the current token; check that `.env` is the file Compose actually reads. |
-| `port is already allocated` | Change `TSCMM_HUB_PORT` in `.env` and recreate the container. |
+| Container exits with a data-directory error | Check the exact local mountpoint and its permissions for UID:GID `568:568` (or the configured identity), including targeted parent traversal. Do not change ownership recursively. |
+| `401 Unauthorized` in the UI | Token mismatch or rotated. Re-enter the current token and check the local app configuration privately. |
+| `port is already allocated` | Change the left side of `8088:8080` in the pull-only YAML (`TSCMM_HUB_PORT` in `.env` for repository Compose), then redeploy. |
 | `413` on upload | Package exceeds `TSCMM_HUB_MAX_UPLOAD_MB` (default 2048 MB) or the manager's 2048 MB cap. |
 | `409` on upload | A package with the same SHA-256 already exists. There is no delete endpoint in v1; use the existing record or a different build. |
 | Plan says a dependency is missing | Upload the dependency first (and its dependencies), then refresh the plan. |
 | Plan reports a cycle | The dependency metadata is cyclic. There is no edit endpoint in v1; upload a corrected build with different dependency metadata. |
 | SQLite `database is locked` or I/O errors | Move the dataset off SMB/NFS to a local ZFS dataset; keep the container as the only writer. |
-| UI shows no mods | Sign in with a valid token; check `/api/health` and `docker compose logs hub`. |
+| UI shows no mods | Sign in with a valid token; check the manager's **Test connection** and the local container logs. A new Hub has no mods yet. |
 | Browser loses the session on a new tab | Expected: the hub token lives in `sessionStorage` for the current tab only. Re-enter it. |
 | A protected package fails on hub install | The current Hub tab sends no key override; install a local copy through the normal install flow or wait for a future UI change. |
 

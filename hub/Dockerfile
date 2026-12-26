@@ -1,7 +1,7 @@
 # TSC Mod Manager central hub — standalone image.
 #
 # Build from the repository root:
-#   docker build -f hub/Dockerfile -t tscmod-hub:0.6.0 .
+#   docker build -f hub/Dockerfile -t tscmod-hub:local-test .
 #
 # The image contains only the hub package, its static UI and the two manager
 # files the hub is allowed to import. It never contains a database, uploaded

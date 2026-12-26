@@ -174,9 +174,9 @@ class HubServerCase(unittest.TestCase):
 
 
 class ConfigurationTests(unittest.TestCase):
-    def test_version_is_0_6_0(self):
-        self.assertEqual(HUB_VERSION, "0.6.0")
-        self.assertEqual(hub.HUB_VERSION, "0.6.0")
+    def test_version_is_0_7_0(self):
+        self.assertEqual(HUB_VERSION, "0.7.0")
+        self.assertEqual(hub.HUB_VERSION, "0.7.0")
         self.assertEqual(hub.MIN_TOKEN_LENGTH, 16)
         self.assertEqual(hub.DEFAULT_DATA_DIR, "/data")
         self.assertEqual(hub.DEFAULT_MAX_UPLOAD_MB, 2048)

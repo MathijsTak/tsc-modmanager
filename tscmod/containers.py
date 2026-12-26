@@ -11,13 +11,19 @@ file names before writing anything to the staging directory.
 """
 from __future__ import annotations
 
+import hashlib
 import os
+import queue
 import re
 import shutil
 import subprocess
 import stat
+import tempfile
+import threading
+import time
 import zipfile
 from dataclasses import dataclass, field
+from enum import Enum
 from pathlib import Path
 
 from .naming import (
@@ -59,6 +65,38 @@ class ExtractResult:
     needs_run: bool = False
     error: str | None = None
     archive_sha256: str = ""
+    error_reason: ArchiveReason | None = None
+
+
+class ArchiveReason(str, Enum):
+    RAR_TOOL_MISSING = "rar_tool_missing"
+    PASSWORD_REQUIRED = "archive_password_required"
+    PASSWORD_INVALID = "archive_password_invalid"
+    TIMEOUT = "archive_timeout"
+    INVALID = "archive_invalid"
+    UNSAFE = "archive_unsafe"
+    LIMIT = "archive_limit"
+    STAGING_FAILED = "archive_staging_failed"
+
+
+_RAR_MESSAGES = {
+    ArchiveReason.RAR_TOOL_MISSING: "RAR needs a full 7-Zip CLI with RAR support. Install 7-Zip and point Settings at 7z or 7zz (not 7za).",
+    ArchiveReason.PASSWORD_REQUIRED: "This RAR is password protected. Enter the vendor key/password and preview again.",
+    ArchiveReason.PASSWORD_INVALID: "7-Zip rejected the RAR password. Check the vendor key/password and preview again.",
+    ArchiveReason.TIMEOUT: "7-Zip timed out while reading this RAR. Check the download or extract it separately and choose the extracted folder.",
+    ArchiveReason.INVALID: "7-Zip could not read the RAR. It may be corrupt, incomplete, or unsupported; for encrypted archives, also check the password. Verify the download or choose the extracted folder.",
+    ArchiveReason.UNSAFE: "This RAR contains unsafe or ambiguous paths or links and was not staged. Obtain a clean package from the provider.",
+    ArchiveReason.LIMIT: "This RAR exceeds staging limits or available disk space. Free disk space or choose a smaller package.",
+    ArchiveReason.STAGING_FAILED: "This RAR could not be staged. Check available disk space and app data folder permissions, then preview again.",
+}
+
+
+class ArchivePreviewError(ValueError):
+    """Fixed user-facing message and stable diagnostic code, never tool output."""
+
+    def __init__(self, reason: ArchiveReason):
+        self.reason = reason.value
+        super().__init__(_RAR_MESSAGES[reason])
 
 
 def sniff(path: str) -> str:
@@ -186,9 +224,325 @@ def _extract_7z(source: Path, dest: Path, sevenzip: str, password: str | None = 
 
 
 def extract_7z_generic(source: Path, dest: Path, sevenzip: str, *, password: str | None = None) -> ExtractResult:
-    """Extract any 7-Zip-supported container (7z, rar, and unknown container
-    formats such as non-zip .rdp variants)."""
+    """Extract a non-RAR 7-Zip-supported container."""
     return _extract_7z(source, dest, sevenzip, password)
+
+
+_RAR_STAGE_BYTES = 32 * 1024**3
+_RAR_MEMBER_LIMIT = 150_000
+_RAR_LIST_BYTES = 96 * 1024**2
+_RAR_ERROR_BYTES = 64 * 1024
+_RAR_READ_BYTES = 64 * 1024
+_RAR4_SIGNATURE = b"Rar!\x1a\x07\x00"
+_RAR5_SIGNATURE = b"Rar!\x1a\x07\x01\x00"
+_RAR_ARCHIVE_SEPARATOR = "----------"
+_RAR_LIST_KEY = re.compile(r"[A-Za-z][A-Za-z0-9 _-]*")
+_RAR_UNIX_MODE = re.compile(r"(?:^|\s)([bcdlps-])[rwxStTs-]{9}(?:\s|$)")
+
+
+def remove_staging_tree(path: Path) -> None:
+    """Dispose of app-owned staging without following links or junctions."""
+    retry = False
+
+    def allow_removal(_func, name, error):
+        nonlocal retry
+        if not isinstance(error[1], PermissionError):
+            return
+        # An archive can preserve read-only files (Windows) or directories
+        # without owner traversal/write access (Unix). Never chmod a link,
+        # reparse point, or a regular file shared by more than one hard link.
+        try:
+            member = Path(name)
+            if is_link(member):
+                return
+            info = member.lstat()
+            if os.name != "nt" and not stat.S_ISDIR(info.st_mode) and path in member.parents:
+                member = member.parent
+                if is_link(member):
+                    return
+                info = member.lstat()
+            if stat.S_ISDIR(info.st_mode):
+                required = stat.S_IRWXU
+            elif os.name == "nt" and stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
+                required = stat.S_IWRITE
+            else:
+                return
+            if info.st_mode & required != required:
+                member.chmod(info.st_mode | required)
+                retry = True
+        except OSError:
+            pass
+
+    for _ in range(3):
+        retry = False
+        shutil.rmtree(path, onerror=allow_removal)
+        if not retry:
+            return
+
+
+def _rar_process(command: list[str], stdout, stderr, *, timeout: float,
+                 stdout_limit: int | None = None, stderr_limit: int | None = None) -> int:
+    deadline = time.monotonic() + timeout
+    try:
+        process = subprocess.Popen(
+            command, stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE if stdout_limit is not None else subprocess.DEVNULL,
+            stderr=subprocess.PIPE if stderr_limit is not None else subprocess.DEVNULL,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except OSError:
+        raise ArchivePreviewError(ArchiveReason.RAR_TOOL_MISSING) from None
+
+    # Use one reader per captured pipe: Windows selectors cannot wait on
+    # subprocess pipes. Only completion/reason messages cross threads; neither
+    # pipe is written directly to disk by the child.
+    results: queue.Queue[ArchiveReason | None] = queue.Queue()
+
+    def drain(pipe, target, remaining):
+        try:
+            # read1 returns available bytes rather than waiting to fill a chunk.
+            while chunk := pipe.read1(min(_RAR_READ_BYTES, remaining + 1)):
+                if len(chunk) > remaining:
+                    if remaining:
+                        target.write(chunk[:remaining])
+                    results.put(ArchiveReason.LIMIT)
+                    return
+                target.write(chunk)
+                remaining -= len(chunk)
+        except (OSError, ValueError):
+            results.put(ArchiveReason.STAGING_FAILED)
+        else:
+            results.put(None)
+
+    readers = []
+    with process:
+        try:
+            for pipe, target, limit in ((process.stdout, stdout, stdout_limit),
+                                        (process.stderr, stderr, stderr_limit)):
+                if pipe is not None:
+                    reader = threading.Thread(target=drain, args=(pipe, target, limit))
+                    reader.start()
+                    readers.append(reader)
+            for _ in readers:
+                reason = results.get(timeout=max(0, deadline - time.monotonic()))
+                if reason is not None:
+                    raise ArchivePreviewError(reason)
+            return process.wait(timeout=max(0, deadline - time.monotonic()))
+        except (queue.Empty, subprocess.TimeoutExpired):
+            raise ArchivePreviewError(ArchiveReason.TIMEOUT) from None
+        finally:
+            if process.returncode is None:
+                # Kill immediately on failure; do not give the tool time to
+                # keep extracting while it handles a graceful termination.
+                process.kill()
+                process.wait()
+            # The trusted CLI is a single process. Reaping it closes the write
+            # ends; join before letting the callers close the capture files.
+            for reader in readers:
+                reader.join()
+
+
+def _rar_reject_tool_failure(raw: bytes, *, password_supplied: bool) -> None:
+    # Match vendor-tool phrases at line starts, not arbitrary member names or
+    # broad keywords. CRC/data errors with “Wrong password?” are ambiguous.
+    for line in decode_console(raw).splitlines():
+        text = line.strip().casefold()
+        if re.match(r"^(?:error:\s*)?(?:wrong|incorrect) password(?:\s*:|[.!]?$)", text):
+            reason = ArchiveReason.PASSWORD_INVALID if password_supplied else ArchiveReason.PASSWORD_REQUIRED
+            raise ArchivePreviewError(reason)
+        if not password_supplied and re.match(r"^(?:error:\s*)?enter password(?:\s*\([^)]*\))?\s*:", text):
+            raise ArchivePreviewError(ArchiveReason.PASSWORD_REQUIRED)
+    raise ArchivePreviewError(ArchiveReason.INVALID)
+
+
+def _rar_listing(raw: bytes, *, password_supplied: bool, byte_limit: int) -> tuple[dict[str, int], set[str]]:
+    """Validate the technical listing before any archive member is written."""
+    try:
+        listing = raw.decode("utf-8-sig").replace("\r\n", "\n")
+    except UnicodeError:
+        raise ArchivePreviewError(ArchiveReason.INVALID) from None
+    header, separator, members = listing.partition(f"\n{_RAR_ARCHIVE_SEPARATOR}\n")
+    if not separator or not re.search(r"^Type = Rar5?$", header, re.MULTILINE):
+        raise ArchivePreviewError(ArchiveReason.INVALID)
+    if re.search(r"^Multivolume = \+$|^Volumes = (?:[2-9]|\d{2,})$", header, re.MULTILINE):
+        raise ArchivePreviewError(ArchiveReason.INVALID)
+    known: dict[str, tuple[str, bool]] = {}
+    explicit: set[str] = set()
+    files: dict[str, int] = {}
+    dirs: set[str] = set()
+    encrypted = False
+    total = 0
+    for index, block in enumerate(members.split("\n\n")):
+        if not block.strip("\n"):
+            continue
+        if index >= _RAR_MEMBER_LIMIT:
+            raise ArchivePreviewError(ArchiveReason.LIMIT)
+        fields: dict[str, str] = {}
+        for line in block.strip("\n").split("\n"):
+            key, sep, value = line.partition(" = ")
+            if not sep or not _RAR_LIST_KEY.fullmatch(key) or key in fields:
+                raise ArchivePreviewError(ArchiveReason.UNSAFE)
+            fields[key] = value
+        if not block.startswith("Path = ") or fields.get("Folder") not in ("+", "-"):
+            raise ArchivePreviewError(ArchiveReason.UNSAFE)
+        rel = fields["Path"]
+        if len(rel) > 1024 or any(c in rel for c in "\x7f\x85\u2028\u2029"):
+            raise ArchivePreviewError(ArchiveReason.UNSAFE)
+        try:
+            rel = normalize_rel(rel)
+        except UnsafePath:
+            raise ArchivePreviewError(ArchiveReason.UNSAFE) from None
+        is_dir = fields["Folder"] == "+"
+        unix_mode = _RAR_UNIX_MODE.search(fields.get("Attributes", ""))
+        has_link = any(
+            fields.get(key, "") not in ("", "-") for key in (
+                "Symbolic Link", "Hard Link", "Copy Link", "Reparse Point", "Junction", "Alternate Stream",
+            )
+        )
+        if has_link or unix_mode and unix_mode[1] != ("d" if is_dir else "-"):
+            raise ArchivePreviewError(ArchiveReason.UNSAFE)
+        if fields.get("Split Before") == "+" or fields.get("Split After") == "+":
+            raise ArchivePreviewError(ArchiveReason.INVALID)
+        encrypted |= fields.get("Encrypted") == "+"
+        if rel in explicit:
+            raise ArchivePreviewError(ArchiveReason.UNSAFE)
+        explicit.add(rel)
+        parts = rel.split("/")
+        if len(parts) > 128:
+            raise ArchivePreviewError(ArchiveReason.UNSAFE)
+        for count in range(1, len(parts) + 1):
+            name = "/".join(parts[:count])
+            key = fold(name)
+            directory = count < len(parts) or is_dir
+            prior = known.setdefault(key, (name, directory))
+            if prior != (name, directory):
+                raise ArchivePreviewError(ArchiveReason.UNSAFE)
+            if directory:
+                dirs.add(name)
+            if len(known) > _RAR_MEMBER_LIMIT:
+                raise ArchivePreviewError(ArchiveReason.LIMIT)
+        if not is_dir:
+            size = fields.get("Size", "")
+            if not re.fullmatch(r"[0-9]{1,20}", size):
+                raise ArchivePreviewError(ArchiveReason.INVALID)
+            files[rel] = int(size)
+            total += files[rel]
+            if total > byte_limit:
+                raise ArchivePreviewError(ArchiveReason.LIMIT)
+    if encrypted and not password_supplied:
+        raise ArchivePreviewError(ArchiveReason.PASSWORD_REQUIRED)
+    return files, dirs
+
+
+def _rar_staged_entries(dest: Path, files: dict[str, int], dirs: set[str]) -> list[Entry]:
+    dest = Path(fs_path(dest.absolute()))
+    entries: list[Entry] = []
+    pending = [dest]
+    while pending:
+        parent = pending.pop()
+        if is_link(parent):
+            raise ArchivePreviewError(ArchiveReason.UNSAFE)
+        for member in parent.iterdir():
+            info = member.lstat()
+            rel = member.relative_to(dest).as_posix()
+            if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                raise ArchivePreviewError(ArchiveReason.UNSAFE)
+            if stat.S_ISDIR(info.st_mode) and rel in dirs:
+                pending.append(member)
+            elif stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and rel in files:
+                if files[rel] != info.st_size:
+                    raise ArchivePreviewError(ArchiveReason.INVALID)
+                entries.append(Entry(rel, str(member), info.st_size, rel))
+            else:
+                raise ArchivePreviewError(ArchiveReason.UNSAFE)
+    if len(entries) != len(files):
+        raise ArchivePreviewError(ArchiveReason.INVALID)
+    return sorted(entries, key=lambda e: fold(e.rel))
+
+
+def extract_rar_to(source: Path, dest: Path, sevenzip: str | None, *, password: str | None = None) -> ExtractResult:
+    """Read one RAR into a new directory under private, app-owned staging."""
+    dest_created = False
+    success = False
+    try:
+        if not sevenzip:
+            raise ArchivePreviewError(ArchiveReason.RAR_TOOL_MISSING)
+        dest.mkdir(mode=0o700)
+        dest_created = True
+        # Use the same private snapshot for listing and extraction. A change
+        # to the selected file between those calls cannot bypass validation.
+        digest = hashlib.sha256()
+        with tempfile.TemporaryDirectory(prefix="rar-input-", dir=dest.parent) as work:
+            snapshot = Path(work).absolute() / "input.rar"
+            remaining = min(_RAR_STAGE_BYTES, shutil.disk_usage(work).free)
+            if not stat.S_ISREG(os.stat(fs_path(source), follow_symlinks=False).st_mode):
+                raise ArchivePreviewError(ArchiveReason.INVALID)
+            with open(fs_path(source), "rb") as src, snapshot.open("xb") as out:
+                if os.fstat(src.fileno()).st_size > remaining:
+                    raise ArchivePreviewError(ArchiveReason.LIMIT)
+                signature = src.read(len(_RAR5_SIGNATURE))
+                if signature.startswith(_RAR4_SIGNATURE):
+                    archive_type = "rar"
+                elif signature == _RAR5_SIGNATURE:
+                    archive_type = "rar5"
+                else:
+                    raise ArchivePreviewError(ArchiveReason.INVALID)
+                remaining -= len(signature)
+                if remaining < 0:
+                    raise ArchivePreviewError(ArchiveReason.LIMIT)
+                digest.update(signature)
+                out.write(signature)
+                while chunk := src.read(1024 * 1024):
+                    remaining -= len(chunk)
+                    if remaining < 0:
+                        raise ArchivePreviewError(ArchiveReason.LIMIT)
+                    digest.update(chunk)
+                    out.write(chunk)
+            switches = [f"-t{archive_type}", "-bd", "-bsp0", "-sccUTF-8"]
+            if password:
+                switches.append(f"-p{password}")
+            source_args = ["--", str(snapshot)]
+            with tempfile.TemporaryFile(dir=work) as listing, tempfile.TemporaryFile(dir=work) as errors:
+                status = _rar_process(
+                    [sevenzip, "l", "-slt", *switches, *source_args], listing, errors,
+                    timeout=60, stdout_limit=_RAR_LIST_BYTES, stderr_limit=_RAR_ERROR_BYTES,
+                )
+                listing.seek(0)
+                errors.seek(0)
+                if status:
+                    # Some full CLI builds write an encrypted-header prompt
+                    # to stdout; do not inspect filenames for error phrases.
+                    top = listing.read(64 * 1024).split(b"\n----------", 1)[0]
+                    _rar_reject_tool_failure(errors.read(64 * 1024) + b"\n" + top, password_supplied=bool(password))
+                files, dirs = _rar_listing(
+                    listing.read(), password_supplied=bool(password),
+                    byte_limit=min(_RAR_STAGE_BYTES, shutil.disk_usage(dest).free),
+                )
+            if files:
+                # Select only validated files. Do not pass a directory or use
+                # wildcard expansion: either could accept unlisted members.
+                include = Path(work).absolute() / "members.txt"
+                include.write_bytes(("\n".join(files) + "\n").encode("utf-8"))
+                with tempfile.TemporaryFile(dir=work) as errors:
+                    status = _rar_process(
+                        [sevenzip, "x", "-y", "-bso0", "-aos", "-sns-", "-spd", "-ssc", "-scsUTF-8",
+                         f"-i@{include}", f"-o{dest.absolute()}", *switches, *source_args],
+                        subprocess.DEVNULL, errors, timeout=3600, stderr_limit=_RAR_ERROR_BYTES,
+                    )
+                    if status:
+                        errors.seek(0)
+                        _rar_reject_tool_failure(errors.read(64 * 1024), password_supplied=bool(password))
+            entries = _rar_staged_entries(dest, files, dirs)
+        success = True
+        return ExtractResult(kind="rar", entries=entries, archive_sha256=digest.hexdigest())
+    except ArchivePreviewError as exc:
+        reason = ArchiveReason(exc.reason)
+    except (ValueError, OSError):
+        reason = ArchiveReason.STAGING_FAILED
+    finally:
+        if dest_created and not success:
+            remove_staging_tree(dest)
+    return ExtractResult(kind="rar", error=_RAR_MESSAGES[reason], error_reason=reason)
 
 
 def extract_zip_to(source: Path, dest: Path, *, encoding: str | None = None, password: str | None = None) -> ExtractResult:

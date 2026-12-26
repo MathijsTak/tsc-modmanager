@@ -148,7 +148,7 @@ class _HubHandler(BaseHTTPRequestHandler):
             if self.stub.health_body is not None:
                 self._send(self.stub.health_status, self.stub.health_body)
             else:
-                self._json(self.stub.health_status, {"ok": True, "version": "0.6.0", "mods": 0, "packages": 0})
+                self._json(self.stub.health_status, {"ok": True, "version": "0.7.0", "mods": 0, "packages": 0})
             return
         if path == "/api/mods":
             if self.stub.list_body is not None:
@@ -268,7 +268,7 @@ class HubClientTests(StubHubCase):
         stub = self.start_hub()
         stub.mods = [{"id": 1, "slug": "route", "name": "Route", "state": "ready"}]
         client = hub_mod.HubClient(stub.base_url, TOKEN)
-        self.assertEqual(client.health()["version"], "0.6.0")
+        self.assertEqual(client.health()["version"], "0.7.0")
         self.assertEqual(client.list_mods(), stub.mods)
         self.assertEqual(client.get_mod(1)["id"], 1)
         self.assertTrue(stub.requests)
@@ -506,7 +506,7 @@ class HubProxyTests(LocalApiCase):
         self.request("POST", "/api/hub/test", {}, status=400)  # nothing configured
         self.configure_hub()
         data = self.request("POST", "/api/hub/test", {})
-        self.assertEqual(data, {"ok": True, "version": "0.6.0"})
+        self.assertEqual(data, {"ok": True, "version": "0.7.0"})
 
         self.store.set_setting("hub_token", "wrong-token-0123456789")
         _code, _payload, text = self.raw("POST", "/api/hub/test", {})
@@ -743,10 +743,10 @@ class HubInstallTests(LocalApiCase):
 
 class VersionTests(LocalApiCase):
     def test_version_is_060(self):
-        self.assertEqual(APP_VERSION, "0.6.0")
-        self.assertEqual(tscmod.__version__, "0.6.0")
+        self.assertEqual(APP_VERSION, "0.7.0")
+        self.assertEqual(tscmod.__version__, "0.7.0")
         health = self.request("GET", "/api/health")
-        self.assertEqual(health["version"], "0.6.0")
+        self.assertEqual(health["version"], "0.7.0")
 
 
 if __name__ == "__main__":

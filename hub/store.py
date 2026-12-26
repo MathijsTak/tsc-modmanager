@@ -8,18 +8,23 @@ from __future__ import annotations
 
 import datetime as _dt
 import json
+import logging
 import os
 import re
 import sqlite3
+import stat
 import tempfile
 import threading
 import unicodedata
+from collections import Counter
 from contextlib import contextmanager
 from pathlib import Path
 
 from tscmod.localisation import parse_fragment
 
 from . import DEFAULT_MAX_UPLOAD_MB
+
+LOGGER = logging.getLogger("tscmod.hub")
 
 ALLOWED_EXTENSIONS = frozenset({".zip", ".rwp", ".rpk", ".rdp", ".exe", ".7z", ".rar"})
 RESERVED_WINDOWS_NAMES = frozenset(
@@ -37,9 +42,18 @@ MAX_CATEGORY = 60
 MAX_LOCALISED = 8192
 MAX_DEPENDENCIES = 100
 MAX_SLUG = 64
+RESERVATION_LIFETIME = _dt.timedelta(hours=24)
 
 _SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
 _SHA_RE = re.compile(r"^[0-9a-f]{64}$")
+_UPLOAD_PREFIX = "upload-"
+_UPLOAD_SUFFIX = ".part"
+# CPython's mkstemp generates eight characters from this alphabet.
+_UPLOAD_PART_RE = re.compile(r"upload-[a-z0-9_]{8}\.part")
+
+
+def _is_reparse(info: os.stat_result) -> bool:
+    return bool(getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT)
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS mods (
@@ -64,6 +78,12 @@ CREATE TABLE IF NOT EXISTS mods (
 );
 CREATE INDEX IF NOT EXISTS idx_mods_slug ON mods(slug);
 CREATE INDEX IF NOT EXISTS idx_mods_sha ON mods(sha256);
+CREATE INDEX IF NOT EXISTS idx_mods_reservation_age ON mods(updated_at)
+    WHERE state = 'reserved' AND package_rel = '';
+CREATE TABLE IF NOT EXISTS expired_reservation_slugs (
+    slug TEXT PRIMARY KEY,
+    sha256 TEXT NOT NULL
+);
 """
 
 
@@ -76,12 +96,9 @@ class HubError(Exception):
         self.status = status
 
 
-def _now() -> str:
-    return (
-        _dt.datetime.now(_dt.timezone.utc)
-        .isoformat(timespec="seconds")
-        .replace("+00:00", "Z")
-    )
+def _utc_timestamp(offset: _dt.timedelta = _dt.timedelta()) -> str:
+    moment = _dt.datetime.now(_dt.timezone.utc) + offset
+    return moment.isoformat(timespec="seconds").replace("+00:00", "Z")
 
 
 def _has_control_chars(value: str) -> bool:
@@ -166,7 +183,7 @@ def slugify(text: str) -> str:
 
 
 class HubStore:
-    """Thread-safe SQLite metadata and package store for one hub data dir."""
+    """Thread-safe store owning a dedicated local data directory exclusively."""
 
     def __init__(self, data_dir: str | os.PathLike, max_upload_mb: int = DEFAULT_MAX_UPLOAD_MB):
         if isinstance(max_upload_mb, bool) or not isinstance(max_upload_mb, int) or max_upload_mb <= 0:
@@ -178,17 +195,19 @@ class HubStore:
         self.packages_dir = self.data_dir / "packages"
         self.tmp_dir = self.packages_dir / ".tmp"
         self._lock = threading.RLock()
+        self._active_uploads: Counter[int] = Counter()
+        self._instance_fd: int | None = None
         self._closed = False
 
         try:
             self.data_dir.mkdir(parents=True, exist_ok=True)
-            self.packages_dir.mkdir(parents=True, exist_ok=True)
-            self.tmp_dir.mkdir(parents=True, exist_ok=True)
         except OSError as exc:
             raise HubError("Hub data directory is not writable", 500) from exc
-        self._check_writable()
+        self._lock_data_dir()
         self._conn = None
         try:
+            self._ensure_upload_directories()
+            self._check_writable()
             self._conn = sqlite3.connect(
                 str(self.db_path), timeout=30, check_same_thread=False, isolation_level=None
             )
@@ -199,15 +218,80 @@ class HubStore:
             self._conn.execute("PRAGMA foreign_keys=ON")
             with self._lock:
                 self._conn.executescript(SCHEMA)
-        except sqlite3.Error as exc:
-            if self._conn is not None:
-                try:
-                    self._conn.close()
-                except sqlite3.Error:
-                    pass
-            raise HubError("Hub database could not be opened or initialised", 500) from exc
+            self.expire_stale_reservations()
+            self._reclaim_upload_parts()
+        except BaseException as exc:
+            self.close()
+            if isinstance(exc, sqlite3.Error):
+                raise HubError("Hub database could not be opened or initialised", 500) from exc
+            raise
 
     # -- lifecycle ---------------------------------------------------------
+
+    def _lock_data_dir(self) -> None:
+        # Never unlink this lock file: every instance must lock the same inode.
+        path = self.data_dir / ".hub.lock"
+        fd = None
+        try:
+            fd = os.open(path, os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o600)
+            info = path.lstat()
+            if (not stat.S_ISREG(info.st_mode) or _is_reparse(info) or info.st_nlink != 1
+                    or not os.path.samestat(info, os.fstat(fd))):
+                raise HubError("Hub data directory lock is unsafe", 500)
+            try:
+                if os.name == "nt":
+                    import msvcrt
+
+                    msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                else:
+                    import fcntl
+
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError as exc:
+                raise HubError("Hub data directory is already in use or cannot be locked", 500) from exc
+            self._instance_fd, fd = fd, None
+        except OSError as exc:
+            raise HubError("Hub data directory is not writable or cannot be locked", 500) from exc
+        finally:
+            if fd is not None:
+                os.close(fd)
+
+    def _ensure_upload_directories(self) -> None:
+        for directory in (self.packages_dir, self.tmp_dir):
+            try:
+                directory.mkdir(exist_ok=True)
+                info = directory.lstat()
+                if not stat.S_ISDIR(info.st_mode) or _is_reparse(info):
+                    raise HubError("Hub upload directory must be a real directory", 500)
+            except OSError as exc:
+                raise HubError("Hub upload directory is not writable", 500) from exc
+
+    def _reclaim_upload_parts(self) -> None:
+        # Called only at startup under the lifetime instance lock, before a
+        # request can open a part. Even a recent part cannot have a live owner.
+        linked = {
+            row["package_rel"] for row in self._conn.execute(
+                "SELECT package_rel FROM mods WHERE package_rel LIKE '.tmp/%'"
+            )
+        }
+        failed = False
+        try:
+            with os.scandir(self.tmp_dir) as entries:
+                for entry in entries:
+                    if not _UPLOAD_PART_RE.fullmatch(entry.name) or f".tmp/{entry.name}" in linked:
+                        continue
+                    try:
+                        info = entry.stat(follow_symlinks=False)
+                        if stat.S_ISREG(info.st_mode) and not _is_reparse(info) and info.st_nlink == 1:
+                            os.unlink(entry.path)
+                    except FileNotFoundError:
+                        continue
+                    except OSError:
+                        failed = True
+        except OSError:
+            failed = True
+        if failed:
+            LOGGER.warning("Some abandoned upload parts could not be cleaned up; retrying at next startup")
 
     def _check_writable(self) -> None:
         for directory in (self.data_dir, self.packages_dir, self.tmp_dir):
@@ -233,9 +317,17 @@ class HubStore:
                 return
             self._closed = True
             try:
-                self._conn.close()
+                if self._conn is not None:
+                    self._conn.close()
             except sqlite3.Error:
                 pass
+            self._release_data_dir_if_idle()
+
+    def _release_data_dir_if_idle(self) -> None:
+        # Daemon request threads may still be unwinding after server_close().
+        if self._closed and not self._active_uploads and self._instance_fd is not None:
+            fd, self._instance_fd = self._instance_fd, None
+            os.close(fd)
 
     @contextmanager
     def _transaction(self):
@@ -337,14 +429,55 @@ class HubStore:
 
     # -- metadata ----------------------------------------------------------
 
+    def _slug_available(self, slug: str, sha256: str) -> bool:
+        if self._get_by_slug(slug) is not None:
+            return False
+        previous = self._conn.execute(
+            "SELECT sha256 FROM expired_reservation_slugs WHERE slug = ?", (slug,)
+        ).fetchone()
+        return previous is None or previous["sha256"] == sha256
+
     def _unique_slug(self, base: str, sha256: str) -> str:
-        if self._get_by_slug(base) is None:
+        if self._slug_available(base, sha256):
             return base
         for length in (8, 12, 16, 32, 64):
             candidate = f"{base[: MAX_SLUG - length - 1]}-{sha256[:length]}"
-            if self._get_by_slug(candidate) is None:
+            if self._slug_available(candidate, sha256):
                 return candidate
         raise HubError("Could not allocate a unique mod slug", 409)
+
+    def _can_expire(self, row, cutoff: str) -> bool:
+        return (
+            row["state"] == "reserved"
+            and row["package_rel"] == ""
+            and row["updated_at"] <= cutoff
+            and row["id"] not in self._active_uploads
+        )
+
+    @staticmethod
+    def _expire_reservation(conn, row) -> None:
+        # Dependencies use slugs: never rebind an expired slug to unrelated bytes.
+        conn.execute(
+            "INSERT OR IGNORE INTO expired_reservation_slugs (slug, sha256) VALUES (?, ?)",
+            (row["slug"], row["sha256"]),
+        )
+        conn.execute("DELETE FROM mods WHERE id = ?", (row["id"],))
+
+    def expire_stale_reservations(self) -> int:
+        """Remove idle, unlinked reservations, never touching package files."""
+        with self._transaction() as conn:
+            cutoff = _utc_timestamp(-RESERVATION_LIFETIME)
+            stale = conn.execute(
+                """SELECT id, slug, sha256, state, package_rel, updated_at FROM mods
+                   WHERE state = 'reserved' AND package_rel = '' AND updated_at <= ?""",
+                (cutoff,),
+            ).fetchall()
+            expired = 0
+            for row in stale:
+                if self._can_expire(row, cutoff):
+                    self._expire_reservation(conn, row)
+                    expired += 1
+            return expired
 
     def create_mod(self, payload: dict) -> dict:
         """Atomically validate and reserve a mod record (state ``reserved``)."""
@@ -412,12 +545,16 @@ class HubStore:
 
         base_text = name or os.path.splitext(filename)[0]
         base_slug = slugify(base_text)
-        now = _now()
 
         with self._transaction() as conn:
             duplicate = conn.execute(
-                "SELECT id, slug, state FROM mods WHERE sha256 = ?", (sha256,)
+                "SELECT * FROM mods WHERE sha256 = ?", (sha256,)
             ).fetchone()
+            if duplicate is not None and self._can_expire(
+                duplicate, _utc_timestamp(-RESERVATION_LIFETIME)
+            ):
+                self._expire_reservation(conn, duplicate)
+                duplicate = None
             if duplicate is not None:
                 if duplicate["state"] == "reserved":
                     # The metadata reservation exists but the package upload was
@@ -435,6 +572,7 @@ class HubStore:
             if slug in dependencies:
                 raise HubError("A mod cannot depend on itself", 400)
 
+            now = _utc_timestamp()
             try:
                 cursor = conn.execute(
                     """
@@ -465,6 +603,7 @@ class HubStore:
                 )
             except sqlite3.IntegrityError as exc:
                 raise HubError("A mod with the same SHA-256 or slug already exists", 409) from exc
+            conn.execute("DELETE FROM expired_reservation_slugs WHERE slug = ?", (slug,))
             mod_id = int(cursor.lastrowid)
 
         return {
@@ -492,10 +631,29 @@ class HubStore:
 
     # -- package upload/download ------------------------------------------
 
+    @contextmanager
+    def package_upload(self, ref):
+        """Resolve and pin a reservation before streaming, without holding the DB lock."""
+        with self._lock:
+            row = self._require_row(ref)
+            if row["state"] != "reserved":
+                raise HubError("Package has already been uploaded", 409)
+            if self._can_expire(row, _utc_timestamp(-RESERVATION_LIFETIME)):
+                raise HubError("Mod not found", 404)
+            self._active_uploads[row["id"]] += 1
+        try:
+            yield row
+        finally:
+            with self._lock:
+                self._active_uploads[row["id"]] -= 1
+                if not self._active_uploads[row["id"]]:
+                    del self._active_uploads[row["id"]]
+                self._release_data_dir_if_idle()
+
     def new_upload_temp(self) -> tuple[int, str]:
         """Create a private 0600 temp file for a streaming upload."""
         try:
-            fd, path = tempfile.mkstemp(dir=str(self.tmp_dir), prefix="upload-", suffix=".part")
+            fd, path = tempfile.mkstemp(dir=str(self.tmp_dir), prefix=_UPLOAD_PREFIX, suffix=_UPLOAD_SUFFIX)
         except OSError as exc:
             raise HubError("Could not create a temporary upload file", 500) from exc
         try:
@@ -522,7 +680,7 @@ class HubStore:
             except OSError as exc:
                 raise HubError("Could not store the package", 500) from exc
 
-            now = _now()
+            now = _utc_timestamp()
             with self._transaction() as conn:
                 updated = conn.execute(
                     """

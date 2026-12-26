@@ -109,7 +109,7 @@
 
     <section id="tab-mods" class="tab">
       <div class="toolbar">
-        <input id="mods-search" type="search" placeholder="Filter by name, provider, product, category…">
+        <input id="mods-search" type="search" aria-label="Search installed mods" placeholder="Filter by name, provider, product, category…">
         <label class="check"><input type="checkbox" id="mods-show-removed"> Show removed</label>
         <button class="btn" id="mods-refresh">Refresh</button>
       </div>
@@ -128,13 +128,25 @@
     </section>
 
     <section id="tab-install" class="tab">
+      <section id="install-queue" class="card hidden" aria-labelledby="install-queue-title">
+        <div class="card-head"><h2 id="install-queue-title" tabindex="-1">Install queue</h2></div>
+        <p class="muted small">Packages are reviewed one at a time in the order returned by the file picker. Only the Install button on the current preview can install anything.</p>
+        <ol id="install-queue-list" class="install-queue-list"></ol>
+        <p id="install-queue-status" role="status" aria-atomic="true"></p>
+        <div class="btn-row">
+          <button class="btn" type="button" id="install-queue-retry">Retry preview</button>
+          <button class="btn" type="button" id="install-queue-skip">Skip current package</button>
+          <button class="btn btn-danger" type="button" id="install-queue-cancel">Cancel queue</button>
+        </div>
+      </section>
       <div class="card">
         <div class="card-head"><h2>Install a mod package</h2></div>
         <div class="row">
-          <input id="install-source" type="text" placeholder="C:\Mods\My Route v1.2.zip   (or .rwp, .rdp, .exe, folder)">
-          <button class="btn" id="install-browse">Browse…</button>
+          <input id="install-source" type="text" aria-label="Local package or folder path" placeholder="C:\Mods\My Route v1.2.zip   (or .rwp, .rdp, .exe, folder)">
+          <button class="btn" id="install-browse">Browse packages…</button>
           <button class="btn btn-primary" id="install-analyze">Analyse</button>
         </div>
+        <p class="muted small">Browse to select one or more files, or enter a single package or folder path.</p>
         <div class="grid-2" style="margin-top:8px">
           <label class="field" for="install-key-select">Stored license key
             <select id="install-key-select" aria-describedby="install-key-hint">
@@ -153,86 +165,113 @@
           <label class="field">Legacy ZIP name encoding<select id="install-encoding"><option value="">ZIP default (CP437/UTF-8)</option><option value="cp1252">Windows Western (CP1252)</option><option value="cp1250">Windows Central European (CP1250)</option><option value="cp866">DOS Cyrillic (CP866)</option></select></label>
         </details>
         <p class="muted small">Nothing is written to the game folder until you press Install. Archives are extracted to a staging area, readmes are parsed for install notes and serial-key hints, and conflicts are listed first.</p>
-        <div id="install-progress"></div>
+        <div id="install-progress" role="status" aria-atomic="true" tabindex="-1"></div>
       </div>
       <div id="install-plan" class="hidden"></div>
       <div id="install-result" class="hidden"></div>
     </section>
 
     <section id="tab-hub" class="tab">
-      <div class="card" aria-labelledby="hub-conn-title">
+      <div class="card" aria-label="Hub destination and views">
         <div class="card-head">
-          <h2 id="hub-conn-title">Hub connection</h2>
+          <h2 id="hub-destination" aria-live="polite">Destination: not set</h2>
           <span id="hub-status-pill" class="pill pill-muted">Not configured</span>
         </div>
-        <p class="muted small">The hub stores mods and metadata on your TrueNAS/HexOS server. The token is sent only to your local manager backend and is never shown again. Remote access needs HTTPS through a trusted LAN, VPN or reverse proxy.</p>
-        <div class="hub-conn-grid">
-          <label class="field" for="hub-url">Hub URL
-            <input id="hub-url" type="url" inputmode="url" autocomplete="off" placeholder="http://truenas.local:8088">
-          </label>
-          <label class="field" for="hub-token">API token
-            <input id="hub-token" type="password" autocomplete="new-password" placeholder="Paste the hub API token">
-          </label>
+        <div class="btn-row" role="group" aria-label="Hub view">
+          <button class="btn btn-primary" type="button" id="hub-mode-browse" aria-controls="hub-browse-view" aria-pressed="true">Browse / Install</button>
+          <button class="btn" type="button" id="hub-mode-publish" aria-controls="hub-publish-view" aria-pressed="false">Publish</button>
         </div>
-        <p id="hub-conn-detail" class="muted small">Enter the hub URL and token, then save.</p>
-        <div class="btn-row">
-          <button class="btn btn-primary" id="hub-save">Save</button>
-          <button class="btn" id="hub-test" disabled>Test connection</button>
-          <button class="btn btn-danger" id="hub-forget" disabled>Forget token</button>
-        </div>
-        <div id="hub-test-result" role="status"></div>
-      </div>
-
-      <div class="toolbar">
-        <input id="hub-mods-search" type="search" placeholder="Filter remote mods by name, provider, category…" aria-label="Filter remote mods">
-        <button class="btn" id="hub-mods-refresh" disabled>Refresh</button>
-      </div>
-      <div id="hub-mods-error" role="alert"></div>
-      <div class="card table-card">
-        <table class="data">
-          <thead><tr><th>Remote mod</th><th>Provider</th><th class="num">Size</th><th>Upload state</th><th>Dependencies</th></tr></thead>
-          <tbody id="hub-mods-body"></tbody>
-        </table>
-        <div id="hub-mods-empty" class="empty">Save the hub URL and token, then refresh to list remote mods.</div>
-      </div>
-
-      <div id="hub-mod-detail" class="card"><div class="empty">Select a remote mod to see its details, raw localisation text and dependency plan.</div></div>
-      <div id="hub-plan" class="hidden"></div>
-      <div id="hub-install-result" class="card hidden" role="status"></div>
-
-      <div class="card" aria-labelledby="hub-upload-title">
-        <div class="card-head">
-          <h2 id="hub-upload-title">Upload a local package</h2>
-          <span class="muted small">One explicit upload — nothing is uploaded automatically</span>
-        </div>
-        <label class="field" for="hub-upload-path">Local package path
-          <div class="row">
-            <input id="hub-upload-path" type="text" placeholder="C:\Mods\Route.zip">
-            <button class="btn" type="button" data-browse="file" data-target="hub-upload-path">Browse…</button>
+        <details class="hub-options" id="hub-connection-settings">
+          <summary>Connection settings</summary>
+          <p class="muted small">The hub stores mods and metadata on your TrueNAS/HexOS server. The token is sent only to your local manager backend and is never shown again. Remote access needs HTTPS through a trusted LAN, VPN or reverse proxy.</p>
+          <div class="hub-conn-grid">
+            <label class="field" for="hub-url">Hub URL
+              <input id="hub-url" type="url" inputmode="url" autocomplete="off" placeholder="http://truenas.local:8088">
+            </label>
+            <label class="field" for="hub-token">API token
+              <input id="hub-token" type="password" autocomplete="new-password" placeholder="Paste the hub API token">
+            </label>
           </div>
-        </label>
-        <div class="hub-form-grid">
-          <label class="field" for="hub-upload-name">Name (optional)<input id="hub-upload-name" type="text" autocomplete="off"></label>
-          <label class="field" for="hub-upload-version">Version (optional)<input id="hub-upload-version" type="text" autocomplete="off"></label>
-          <label class="field" for="hub-upload-provider">Provider (optional)<input id="hub-upload-provider" type="text" autocomplete="off"></label>
-          <label class="field" for="hub-upload-product">Product (optional)<input id="hub-upload-product" type="text" autocomplete="off"></label>
-          <label class="field" for="hub-upload-category">Category (optional)<input id="hub-upload-category" type="text" autocomplete="off" placeholder="freeware or payware"></label>
-        </div>
-        <label class="field" for="hub-upload-deps">Dependencies — hub mods that must be installed first (optional)
-          <select id="hub-upload-deps" multiple size="5" aria-describedby="hub-upload-deps-hint"></select>
-        </label>
-        <p id="hub-upload-deps-hint" class="muted small">Select with Ctrl (or Cmd on macOS) for more than one; only mods in the current remote list are offered. Upload missing dependencies before this package.</p>
-        <label class="field" for="hub-upload-localised">Localisation fragment (optional)
-          <textarea id="hub-upload-localised" rows="3" placeholder="[V2.0] -> Apeldoorn -> Amersfoort -> Utrecht"></textarea>
-        </label>
-        <div id="hub-upload-parsed" class="banner" role="status">Paste a localisation fragment to preview the parsed name and version before uploading.</div>
-        <p id="hub-upload-localised-hint" class="muted small">When the fragment yields a name or version, it replaces the optional Name and Version fields above for this upload. A field the fragment leaves empty falls back to what you typed above.</p>
-        <div class="btn-row" style="margin-top:12px">
-          <button class="btn btn-primary" id="hub-upload-btn">Upload package</button>
-        </div>
-        <div id="hub-upload-progress" class="hidden" role="status"></div>
-        <div id="hub-upload-result" role="status"></div>
+          <p id="hub-conn-detail" class="muted small">Enter the hub URL and token, then save.</p>
+          <div class="btn-row">
+            <button class="btn btn-primary" id="hub-save">Save</button>
+            <button class="btn" id="hub-test" disabled>Test connection</button>
+            <button class="btn btn-danger" id="hub-forget" disabled>Forget token</button>
+          </div>
+          <div id="hub-test-result" role="status"></div>
+        </details>
       </div>
+
+      <section id="hub-browse-view" aria-label="Browse and install remote mods">
+        <div class="toolbar">
+          <input id="hub-mods-search" type="search" placeholder="Filter remote mods by name, provider, category…" aria-label="Filter remote mods">
+          <button class="btn" id="hub-mods-refresh" disabled>Refresh</button>
+        </div>
+        <div id="hub-mods-error" role="alert"></div>
+        <div class="card table-card">
+          <table class="data">
+            <thead><tr><th>Remote mod</th><th>Provider</th><th class="num">Size</th><th>Upload state</th><th>Dependencies</th></tr></thead>
+            <tbody id="hub-mods-body"></tbody>
+          </table>
+          <div id="hub-mods-empty" class="empty">Save the hub URL and token, then refresh to list remote mods.</div>
+        </div>
+
+        <div id="hub-mod-detail" class="card"><div class="empty">Select a remote mod to see its details, raw localisation text and dependency plan.</div></div>
+        <p id="hub-plan-status" role="status" aria-atomic="true"></p>
+        <div id="hub-plan" class="hidden"></div>
+        <div id="hub-install-result" class="card hidden" role="status"></div>
+      </section>
+
+      <section id="hub-publish-view" class="hidden" aria-label="Publish packages to the Hub">
+        <div class="card" aria-labelledby="hub-tracked-title">
+          <div class="card-head"><h2 id="hub-tracked-title" tabindex="-1">Publish a tracked installed mod</h2></div>
+          <p class="muted small">Start in Installed mods. Open Details for a tracked mod and choose Upload to Hub to review only the files recorded for that mod.</p>
+          <div id="hub-tracked-review" class="hidden"></div>
+          <p id="hub-tracked-status" role="status" aria-atomic="true" tabindex="-1"></p>
+          <div class="btn-row">
+            <button class="btn" id="hub-tracked-go-mods" type="button">Open Installed mods</button>
+            <button class="btn hidden" id="hub-tracked-retry" type="button">Review again</button>
+            <button class="btn hidden" id="hub-tracked-cancel" type="button">Cancel review</button>
+            <button class="btn btn-primary hidden" id="hub-tracked-upload" type="button" disabled>Upload to Hub</button>
+          </div>
+        </div>
+        <div class="card" aria-labelledby="hub-upload-title">
+          <div class="card-head">
+            <h2 id="hub-upload-title">Upload a local package</h2>
+            <span class="muted small">One explicit upload — nothing is uploaded automatically</span>
+          </div>
+          <label class="field" for="hub-upload-path">Local package path
+            <div class="row">
+              <input id="hub-upload-path" type="text" placeholder="C:\Mods\Route.zip">
+              <button class="btn" type="button" data-browse="file" data-target="hub-upload-path">Browse…</button>
+            </div>
+          </label>
+          <details class="hub-options" id="hub-upload-options">
+            <summary>Optional metadata, localisation and dependencies</summary>
+            <div class="hub-form-grid">
+              <label class="field" for="hub-upload-name">Name (optional)<input id="hub-upload-name" type="text" autocomplete="off"></label>
+              <label class="field" for="hub-upload-version">Version (optional)<input id="hub-upload-version" type="text" autocomplete="off"></label>
+              <label class="field" for="hub-upload-provider">Provider (optional)<input id="hub-upload-provider" type="text" autocomplete="off"></label>
+              <label class="field" for="hub-upload-product">Product (optional)<input id="hub-upload-product" type="text" autocomplete="off"></label>
+              <label class="field" for="hub-upload-category">Category (optional)<input id="hub-upload-category" type="text" autocomplete="off" placeholder="freeware or payware"></label>
+            </div>
+            <label class="field" for="hub-upload-deps">Dependencies — hub mods that must be installed first (optional)
+              <select id="hub-upload-deps" multiple size="5" aria-describedby="hub-upload-deps-hint"></select>
+            </label>
+            <p id="hub-upload-deps-hint" class="muted small">Select with Ctrl (or Cmd on macOS) for more than one; only mods in the current remote list are offered. Upload missing dependencies before this package.</p>
+            <label class="field" for="hub-upload-localised">Localisation fragment (optional)
+              <textarea id="hub-upload-localised" rows="3" placeholder="[V2.0] -> Apeldoorn -> Amersfoort -> Utrecht"></textarea>
+            </label>
+            <div id="hub-upload-parsed" class="banner" role="status">Paste a localisation fragment to preview the parsed name and version before uploading.</div>
+            <p id="hub-upload-localised-hint" class="muted small">When the fragment yields a name or version, it replaces the optional Name and Version fields above for this upload. A field the fragment leaves empty falls back to what you typed above.</p>
+          </details>
+          <div class="btn-row" style="margin-top:12px">
+            <button class="btn btn-primary" id="hub-upload-btn">Upload package</button>
+          </div>
+          <div id="hub-upload-progress" class="hidden" role="status"></div>
+          <div id="hub-upload-result" role="status"></div>
+        </div>
+      </section>
     </section>
 
     <section id="tab-scanner" class="tab">
@@ -409,6 +448,16 @@
     </section>
 
     <section id="tab-activity" class="tab">
+      <section class="card" aria-labelledby="diagnostics-title">
+        <div class="card-head"><h2 id="diagnostics-title">Diagnostics</h2></div>
+        <p class="muted small">A separate, limited snapshot of diagnostic events. The download contains only the snapshot shown here, not the recent activity below.</p>
+        <div class="btn-row">
+          <button class="btn" type="button" id="diagnostics-refresh">Refresh diagnostic log</button>
+          <button class="btn btn-primary" type="button" id="diagnostics-download" disabled>Download diagnostic log</button>
+        </div>
+        <p id="diagnostics-status" role="status" aria-atomic="true"></p>
+        <pre id="diagnostics-log" class="readme-box diagnostics-log hidden" tabindex="0" aria-label="Diagnostic log snapshot"></pre>
+      </section>
       <div class="card table-card">
         <table class="data">
           <thead><tr><th>When</th><th>Level</th><th>Action</th><th>Detail</th></tr></thead>

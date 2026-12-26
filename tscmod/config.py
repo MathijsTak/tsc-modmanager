@@ -4,7 +4,9 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import stat
+import subprocess
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -232,24 +234,101 @@ def detect_railworks(store) -> tuple[str, str]:
     return configured or DEFAULT_RAILWORKS, "not-found"
 
 
-def find_sevenzip(store) -> str | None:
-    configured = store.get_setting("sevenzip_path", "").strip()
-    if configured and Path(configured).is_file():
-        return configured
-    import shutil
+def _sevenzip_windows_dirs() -> list[Path]:
+    if sys.platform != "win32":
+        return []
+    bases = [os.environ.get(key) for key in ("ProgramW6432", "ProgramFiles", "ProgramFiles(x86)")]
+    drive = os.environ.get("SystemDrive", "C:")
+    bases.extend((f"{drive}\\Program Files", f"{drive}\\Program Files (x86)"))
+    if local_app_data := os.environ.get("LOCALAPPDATA"):
+        bases.append(str(Path(local_app_data) / "Programs"))
+    return [Path(base) / "7-Zip" for base in bases if base]
 
-    found = shutil.which("7z") or shutil.which("7za") or shutil.which("7zz")
-    if found:
-        return found
-    candidates = []
-    if os.name == "nt":
-        for base in (os.environ.get("ProgramFiles"), os.environ.get("ProgramFiles(x86)")):
-            if base:
-                candidates.append(Path(base) / "7-Zip" / "7z.exe")
-        candidates.append(Path(r"C:\Program Files\7-Zip\7z.exe"))
-    for candidate in candidates:
-        if candidate.is_file():
-            return str(candidate)
+
+def _sevenzip_supports_rar(executable: str) -> bool:
+    # Do not infer capability from a filename: some distro builds or packages
+    # omit the RAR codec, and a manually configured full CLI may be renamed.
+    try:
+        probe = subprocess.run(
+            [executable, "i", "-sccUTF-8"], capture_output=True, timeout=5,
+            stdin=subprocess.DEVNULL, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return False
+    if probe.returncode:
+        return False
+    formats = set()
+    in_formats = False
+    for line in probe.stdout.splitlines():
+        line = line.strip()
+        if line == b"Formats:":
+            in_formats = True
+        elif in_formats and line.endswith(b":"):
+            break
+        elif in_formats:
+            match = re.search(rb"\s(Rar5?)\s+rar(?:\s|$)", line)
+            if match:
+                formats.add(match[1])
+    return {b"Rar", b"Rar5"} <= formats
+
+
+def find_sevenzip(store, *, for_rar: bool = False) -> str | None:
+    """Resolve the configured CLI or discover a full CLI before standalone 7za.
+
+    RAR additionally requires advertised RAR/RAR5 support. 7za remains a
+    fallback for other callers, never for RAR.
+    """
+    full_names = ("7z.exe", "7zz.exe", "7z", "7zz") if sys.platform == "win32" else ("7z", "7zz")
+    limited_names = ("7za.exe", "7za") if sys.platform == "win32" else ("7za",)
+    configured = os.path.expandvars(str(store.get_setting("sevenzip_path", "") or "").strip().strip('"'))
+    seen: set[str] = set()
+
+    def accept(candidate: str | Path | None) -> str | None:
+        if not candidate:
+            return None
+        try:
+            path = Path(candidate).expanduser().absolute()
+            if not path.is_file() or not os.access(path, os.X_OK):
+                return None
+        except (OSError, RuntimeError, ValueError):
+            return None
+        name = path.name.casefold()
+        if for_rar and name in {"7za", "7za.exe", "7zr", "7zr.exe", "7zg.exe", "7zfm.exe"}:
+            return None
+        if sys.platform == "win32" and path.suffix.casefold() != ".exe":
+            return None
+        key = os.path.normcase(str(path))
+        if key in seen:
+            return None
+        seen.add(key)
+        return str(path) if not for_rar or _sevenzip_supports_rar(str(path)) else None
+
+    if configured:
+        try:
+            path = Path(configured).expanduser()
+            if path.is_dir():
+                for name in (*full_names, *(limited_names if not for_rar else ())):
+                    if selected := accept(path / name):
+                        return selected
+            else:
+                if selected := accept(path):
+                    return selected
+                if path.name == configured and (selected := accept(shutil.which(configured))):
+                    return selected
+        except (OSError, RuntimeError, ValueError):
+            pass
+
+    for name in full_names:
+        if selected := accept(shutil.which(name)):
+            return selected
+    for directory in _sevenzip_windows_dirs():
+        for name in full_names:
+            if selected := accept(directory / name):
+                return selected
+    if not for_rar:
+        for name in limited_names:
+            if selected := accept(shutil.which(name)):
+                return selected
     return None
 
 

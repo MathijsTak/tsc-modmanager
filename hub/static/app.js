@@ -18,7 +18,7 @@
     signingIn: false,
     loading: false,
     sessionSeq: 0,
-    mods: [],
+    mods: null,
     selectedId: null,
     selectedDetail: null,
     detailSeq: 0,
@@ -115,10 +115,17 @@
     element.className = 'banner' + (tone ? ` banner-${tone}` : '');
   }
 
+  function packageStatus(value) {
+    switch (textOf(value)) {
+      case 'ready': return 'Package uploaded';
+      case 'reserved': return 'Not yet uploaded';
+      default: return 'Package status unknown';
+    }
+  }
+
   function statePill(value) {
-    const s = textOf(value) || 'unknown';
-    const tone = s === 'ready' ? 'ok' : (s === 'reserved' ? 'warn' : 'muted');
-    return `<span class="pill pill-${tone}">${esc(s)}</span>`;
+    const tone = textOf(value) === 'ready' ? 'ok' : 'muted';
+    return `<span class="pill pill-${tone}">${packageStatus(value)}</span>`;
   }
 
   function depChips(deps) {
@@ -244,14 +251,17 @@
     $('detail-state').replaceChildren();
     setBanner($('detail-error'), '');
     $('detail-actions').hidden = true;
-    $('empty-detail-hint').hidden = false;
+    $('empty-detail-hint').hidden = $('mods-table-wrap').hidden;
   }
 
   function clearHubData() {
-    state.mods = [];
+    window.clearTimeout(announceTimer);
+    $('sr-status').textContent = '';
+    state.mods = null;
     state.loading = false;
     state.health = null;
     $('mods-search').value = '';
+    $('show-incomplete').checked = false;
     $('mods-body').replaceChildren();
     $('mods-table-wrap').hidden = true;
     $('mods-empty').hidden = true;
@@ -312,6 +322,7 @@
       textOf(mod.product),
       textOf(mod.category),
       textOf(mod.state),
+      packageStatus(mod.state),
       ...depList(mod).map(depName),
     ].join(' ').toLowerCase();
     return hay.includes(query);
@@ -351,34 +362,37 @@
   }
 
   function renderMods() {
-    const query = String($('mods-search').value || '').trim().toLowerCase();
     const all = state.mods;
-    const filtered = query ? all.filter((mod) => matchMod(mod, query)) : all;
-    const count = $('mod-count');
-    if (!all.length) count.textContent = '';
-    else if (query) count.textContent = `Showing ${filtered.length} of ${all.length} mods`;
-    else count.textContent = `${all.length} mod${all.length === 1 ? '' : 's'}`;
+    if (!all) return '';
+    const query = String($('mods-search').value || '').trim().toLowerCase();
+    const includeIncomplete = $('show-incomplete').checked;
+    const eligible = includeIncomplete ? all : all.filter((mod) => textOf(mod?.state) === 'ready');
+    const filtered = query ? eligible.filter((mod) => matchMod(mod, query)) : eligible;
+    const hiddenCount = all.length - eligible.length;
+    const count = `${filtered.length} mod${filtered.length === 1 ? '' : 's'} shown`
+      + (hiddenCount ? ` · ${hiddenCount} hidden (no uploaded package)` : '');
+    $('mod-count').textContent = count;
 
     const body = $('mods-body');
     const empty = $('mods-empty');
-    if (!all.length) {
-      body.replaceChildren();
-      $('mods-table-wrap').hidden = true;
-      empty.textContent = 'This hub has no mods yet. Upload packages from the TSC Mod Manager hub tab.';
-      empty.hidden = false;
-      return;
+    let emptyMessage = '';
+    const filterHint = 'Turn on “Include mods not yet uploaded” to see those entries.';
+    if (!all.length) emptyMessage = 'No mods have been added to this Hub yet.';
+    else if (!eligible.length) emptyMessage = `No packages have been uploaded yet. ${filterHint}`;
+    else if (!filtered.length) {
+      emptyMessage = hiddenCount ? `No uploaded packages match your search. ${filterHint}` : 'No mods match your search.';
     }
-    if (!filtered.length) {
-      body.replaceChildren();
-      $('mods-table-wrap').hidden = true;
-      empty.textContent = 'No mods match your search.';
-      empty.hidden = false;
-      return;
-    }
-    empty.hidden = true;
-    empty.textContent = '';
-    $('mods-table-wrap').hidden = false;
+    empty.hidden = !emptyMessage;
+    empty.textContent = emptyMessage;
+    $('mods-table-wrap').hidden = !filtered.length;
+    if (state.selectedId === null) $('empty-detail-hint').hidden = !filtered.length;
     body.innerHTML = filtered.map(modRow).join('');
+    return `${count}.${emptyMessage ? ` ${emptyMessage}` : ''}`;
+  }
+
+  function updateLibraryFilter() {
+    const result = renderMods();
+    if (result) announce(result);
   }
 
   async function loadMods(options = {}) {
@@ -386,7 +400,7 @@
     const session = state.sessionSeq;
     state.loading = true;
     updateRefreshButton();
-    setBanner($('list-status'), 'Loading mods…', 'info');
+    setBanner($('list-status'), 'Loading the library…', 'info');
     try {
       const data = await api('/api/mods');
       if (session !== state.sessionSeq || !state.signedIn) return;
@@ -396,7 +410,8 @@
       if (!mods) throw new Error('The hub returned an unexpected mod list.');
       state.mods = mods;
       setBanner($('list-status'), '');
-      renderMods();
+      const result = renderMods();
+      if (options.announce !== false) announce(result);
 
       if (state.selectedId !== null) {
         const selectedId = String(state.selectedId);
@@ -407,12 +422,11 @@
           clearSelection();
         }
       }
-      if (options.announce !== false) announce(`Loaded ${mods.length} mod${mods.length === 1 ? '' : 's'}.`);
     } catch (err) {
       if (err.auth) { onAuthFailure(); return; }
       const message = redact(err.message);
       setBanner($('list-status'), message, 'bad');
-      if (!state.mods.length) {
+      if (!state.mods) {
         $('mods-body').replaceChildren();
         $('mods-table-wrap').hidden = true;
         $('mods-empty').hidden = true;
@@ -442,7 +456,7 @@
       ['Category', esc(textOf(mod.category) || '—')],
       ['Filename', `<span class="mono">${esc(textOf(mod.filename) || '—')}</span>`],
       ['Size', esc(fmtBytes(modSize(mod)))],
-      ['Upload state', esc(textOf(mod.state) || '—')],
+      ['Package status', packageStatus(mod.state)],
       ['SHA-256', `<span class="mono hash">${esc(textOf(mod.sha256) || '—')}</span>`],
       ['Created', `<span class="mono">${esc(textOf(mod.created_at) || '—')}</span>`],
       ['Updated', `<span class="mono">${esc(textOf(mod.updated_at) || '—')}</span>`],
@@ -465,7 +479,7 @@
       : '<p class="muted">This mod declares no dependencies.</p>';
 
     const reservedNote = textOf(mod.state) === 'reserved'
-      ? '<div class="banner banner-warn">This mod is reserved: its metadata exists but the package upload has not finished yet. A plan can still list it; the package may not be available for install.</div>'
+      ? '<div class="banner banner-info">This mod is listed, but its package has not been uploaded yet. You can still preview its dependency plan.</div>'
       : '';
 
     $('detail-body').innerHTML = `${reservedNote}
@@ -552,7 +566,8 @@
     const items = Array.isArray(plan.mods) ? plan.mods : [];
     const missing = Array.isArray(plan.missing) ? plan.missing : [];
     const cycle = Array.isArray(plan.cycle) ? plan.cycle : [];
-    const blockers = missing.length > 0 || cycle.length > 0;
+    const notUploaded = items.filter((item) => item && textOf(item.state) === 'reserved');
+    const blockers = missing.length > 0 || cycle.length > 0 || notUploaded.length > 0;
     const reported = plan.installable === true || (plan.installable === undefined && plan.ok !== false);
     const installable = blockers ? false : reported;
 
@@ -565,6 +580,7 @@
     const blockerText = [];
     if (cycle.length) blockerText.push(`dependency cycle: ${cycle.map(cycleName).join(', ')}`);
     if (missing.length) blockerText.push(`${missing.length} missing dependenc${missing.length === 1 ? 'y' : 'ies'}: ${missing.map(missingName).join(', ')}`);
+    if (notUploaded.length) blockerText.push(`not yet uploaded: ${notUploaded.map(displayName).join(', ')}`);
 
     let summary;
     if (installable) {
@@ -591,6 +607,7 @@
               <span class="plan-main">
                 <span class="plan-name">${esc(name)}</span>
                 <span class="pill pill-${role === 'selected' ? 'accent' : 'purple'}">${roleLabel}</span>
+                ${textOf(mod.state) === 'reserved' ? statePill(mod.state) : ''}
                 ${version ? `<span class="muted small">v${esc(version)}</span>` : ''}
                 ${slug ? `<span class="mono muted">${esc(slug)}</span>` : ''}
               </span>
@@ -734,7 +751,8 @@
     $('signout-btn').addEventListener('click', handleSignOut);
     $('token-input').addEventListener('input', () => { $('token-input').removeAttribute('aria-invalid'); });
     $('refresh-btn').addEventListener('click', () => { void loadMods(); });
-    $('mods-search').addEventListener('input', renderMods);
+    $('mods-search').addEventListener('input', updateLibraryFilter);
+    $('show-incomplete').addEventListener('change', updateLibraryFilter);
     $('plan-btn').addEventListener('click', () => { void previewPlan(); });
     $('mods-body').addEventListener('click', (event) => {
       const button = event.target.closest('button[data-select]');

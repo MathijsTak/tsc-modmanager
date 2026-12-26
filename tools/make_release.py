@@ -7,14 +7,17 @@ Usage:
 """
 from __future__ import annotations
 
+import argparse
+import ast
 import hashlib
 import json
-import sys
+import re
 import zipfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-VERSION = "0.6.0"
+VERSION = "0.7.0"
+HUB_IMAGE = "ghcr.io/mathijstak/tscmod-hub"
 
 # Required entries: every one must exist before a build is attempted.
 REQUIRED = ["app.py", "TSC-ModManager.bat", "README.md", "TEAM.md", ".dockerignore", "docker-compose.yml"]
@@ -52,9 +55,36 @@ def audit(rel: str) -> None:
         raise SystemExit(f"forbidden release path: {rel}")
     if path.is_absolute() or ".." in path.parts:
         raise SystemExit(f"unsafe release path: {rel}")
+    if any((ROOT / parent).is_symlink() for parent in (path, *path.parents)):
+        raise SystemExit(f"symbolic link in release path: {rel}")
     # hub/.env.example is the only permitted dot-env file; it holds placeholders only.
     if path.name.startswith(".env") and rel != "hub/.env.example":
         raise SystemExit(f"forbidden environment file: {rel}")
+
+
+def source_version(rel: str, name: str) -> str:
+    tree = ast.parse((ROOT / rel).read_text(encoding="utf-8"), filename=rel)
+    for stmt in tree.body:
+        if isinstance(stmt, ast.Assign) and any(
+            isinstance(target, ast.Name) and target.id == name for target in stmt.targets
+        ):
+            return ast.literal_eval(stmt.value)
+    raise SystemExit(f"missing {name} in {rel}")
+
+
+def check_versions(expected_version: str | None) -> None:
+    if not re.fullmatch(r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)", VERSION):
+        raise SystemExit(f"invalid packaging version: {VERSION}")
+    for source, version in (
+        ("tscmod/__init__.py", source_version("tscmod/__init__.py", "__version__")),
+        ("hub/__init__.py", source_version("hub/__init__.py", "HUB_VERSION")),
+        ("expected release version", VERSION if expected_version is None else expected_version),
+    ):
+        if version != VERSION:
+            raise SystemExit(f"version mismatch: {source}={version!r}, packaging={VERSION!r}")
+    compose = (ROOT / "docker-compose.yml").read_text(encoding="utf-8")
+    if not re.search(rf"^\s+image:[ \t]+{re.escape(HUB_IMAGE)}:{re.escape(VERSION)}[ \t]*$", compose, re.M):
+        raise SystemExit(f"Compose must pin {HUB_IMAGE}:{VERSION}")
 
 
 def check() -> int:
@@ -78,33 +108,51 @@ def check() -> int:
     return 1 if missing_required else 0
 
 
+def add_zip_entry(zf: zipfile.ZipFile, rel: str, data: bytes) -> None:
+    # Fixed entry metadata makes the tagged CI ZIP reproducible from the same source.
+    entry = zipfile.ZipInfo(f"tsc-modmanager/{rel}")
+    entry.create_system = 3
+    entry.external_attr = 0o100644 << 16
+    zf.writestr(entry, data, compress_type=zipfile.ZIP_DEFLATED)
+
+
 def main() -> int:
-    if any(arg in ("--check", "-n", "--dry-run") for arg in sys.argv[1:]):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--check", "-n", "--dry-run", action="store_true")
+    parser.add_argument("--expected-version")
+    parser.add_argument("--git-commit", help="verified source revision to record in the manifest")
+    parser.add_argument("--output-dir", type=Path, default=ROOT / "dist")
+    args = parser.parse_args()
+    if args.git_commit and not re.fullmatch(r"[0-9a-f]{40}", args.git_commit):
+        parser.error("--git-commit must be a full lowercase Git commit ID")
+    check_versions(args.expected_version)
+    if args.check:
         return check()
 
-    dist = ROOT / "dist"
-    dist.mkdir(exist_ok=True)
+    dist = args.output_dir
+    dist.mkdir(parents=True, exist_ok=True)
     files = []
     for rel in INCLUDE:
         audit(rel)
-        path = ROOT / rel
-        if not path.is_file():
+        if not (ROOT / rel).is_file():
             raise SystemExit(f"missing release file: {rel}")
-        data = path.read_bytes()
-        files.append({"path": rel, "size": len(data), "sha256": sha(data)})
-    build_id = sha("\n".join(f"{f['path']}:{f['sha256']}" for f in files).encode())[:16]
     archive = dist / f"TSC-ModManager-{VERSION}.zip"
     with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as zf:
         for rel in INCLUDE:
-            zf.write(ROOT / rel, f"tsc-modmanager/{rel}")
-        zf.writestr("tsc-modmanager/RELEASE.json", json.dumps({"version": VERSION, "build_id": build_id, "files": files}, indent=2))
+            data = (ROOT / rel).read_bytes()
+            files.append({"path": rel, "size": len(data), "sha256": sha(data)})
+            add_zip_entry(zf, rel, data)
+        build_id = sha("\n".join(f"{f['path']}:{f['sha256']}" for f in files).encode())[:16]
+        metadata = {"version": VERSION, "build_id": build_id, "files": files}
+        if args.git_commit:
+            metadata["git_commit"] = args.git_commit
+        add_zip_entry(zf, "RELEASE.json", json.dumps(metadata, indent=2).encode())
     archive_sha = sha(archive.read_bytes())
     (dist / "RELEASE.json").write_text(json.dumps({
-        "version": VERSION, "build_id": build_id, "archive": archive.name,
-        "archive_sha256": archive_sha, "files": files,
+        **metadata, "archive": archive.name, "archive_sha256": archive_sha,
     }, indent=2), encoding="utf-8")
     (dist / "MANIFEST.sha256").write_text(
-        "\n".join(f"{sha((ROOT / f['path']).read_bytes())}  {f['path']}" for f in files) + "\n", encoding="utf-8")
+        "\n".join(f"{f['sha256']}  {f['path']}" for f in files) + "\n", encoding="utf-8")
     print(json.dumps({"archive": str(archive), "build_id": build_id, "sha256": archive_sha, "files": len(files)}, indent=2))
     return 0
 

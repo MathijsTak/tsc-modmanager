@@ -13,10 +13,18 @@ const status = s => pill(s, ({installed:'ok',manual:'purple',partial:'warn',miss
 const titles = {dashboard:['Dashboard','Installation and dependency status'], fresh:['Fresh Start','Clean setup checklist and manager data reset'], mods:['Installed mods','Verify files, review route usage, and manage installations'], install:['Install package','Review the file plan before changing RailWorks'], hub:['Hub','Remote mod catalogue, upload and dependency-aware install'], scanner:['Scanner','Scan RailWorks routes and scenarios from the GUI'],routes:['Routes & dependents','Imported scans are not a guarantee that a route will run'], missing:['Missing assets','Find unresolved blueprint references in saved scans'], keys:['License keys','For password-protected archives and vendor installers'], settings:['Settings','Choose the local game and library folders'], activity:['Activity','Recent manager operations']};
 const state = {tab:'dashboard', plan:null, mods:[], routes:[], missing:[], keys:[], update:null, cfg:null, scanRoutes:[], missingGroups:[], missingScenarioFilter:'', selectedRoute:'', freshStart:false, launchedWithFresh:false, checklist:[], freshResult:null, registryStatus:null, registryError:'', registryResult:null, registryPending:false, linkKeyId:null, hub:{mods:[],modsError:'',loading:false,selectedId:null,plan:null,results:null,installing:false,parsed:null,parseSeq:0,localShas:new Set(),shasLoaded:false}};
 function toast(text, kind='ok') {const node=document.createElement('div'); node.className=`toast ${kind}`; node.setAttribute('role','status'); node.textContent=text; $('toasts').append(node); setTimeout(()=>node.remove(),6500);}
+class ApiResponseError extends Error {
+  constructor(status,data){
+    super(data?.error||`HTTP ${status}`);
+    this.status=status;
+    this.code=data?.ok===false&&typeof data.code==='string'?data.code:null;
+  }
+}
 async function api(path, body, method=body===undefined?'GET':'POST') {
   const opts={method,headers:{'X-TSC-Local':'1'}};
+  if(path==='diagnostics'&&method==='GET')opts.cache='no-store';
   if(body!==undefined) {opts.headers['Content-Type']='application/json';opts.body=JSON.stringify(body);}
-  const r=await fetch(`/api/${path}`,opts); const d=await r.json(); if(!r.ok||d.ok===false) throw new Error(d.error||`HTTP ${r.status}`); return d;
+  const r=await fetch(`/api/${path}`,opts); const d=await r.json(); if(!r.ok||d?.ok===false) throw new ApiResponseError(r.status,d); return d;
 }
 async function apiStatus(path, body) {
   const opts={method:body===undefined?'GET':'POST',headers:{'X-TSC-Local':'1'}};
@@ -47,6 +55,41 @@ function action(id, fn){$(id).addEventListener('click',e=>{const b=e.target.clos
 function search(rows, id, keys){const q=val(id).toLowerCase();return q?rows.filter(r=>keys.some(k=>String(r[k]??'').toLowerCase().includes(q))):rows;}
 function rows(id, emptyId, data, render){$(id).innerHTML=data.map(render).join('');$(emptyId).classList.toggle('hidden',!!data.length);}
 function activity(items){return items.map(x=>`<tr><td>${esc(x.ts)}</td><td>${pill(x.level,x.level==='warn'?'warn':'muted')}</td><td>${esc(x.action)}</td><td>${esc(x.detail)}</td></tr>`).join('');}
+// Mirror the local API enums; never display or download arbitrary strings or extra fields.
+const diagnosticEvents=new Set(['preview','commit','discard','queue_skip','queue_cancel']);
+const diagnosticOutcomes=new Set(['ok','failed','partial']);
+const diagnosticReasons=new Set(['none','invalid_request','source_missing','preview_failed','rar_tool_missing','archive_password_required','archive_password_invalid','archive_timeout','archive_invalid','archive_unsafe','archive_limit','archive_staging_failed','rar_read','checksum_mismatch','plan_unavailable','commit_failed','files_failed','discard_failed','user_action']);
+let diagnosticSnapshot=null, diagnosticLoad=0;
+async function loadDiagnostics(){
+  const seq=++diagnosticLoad, log=$('diagnostics-log'), statusEl=$('diagnostics-status'), download=$('diagnostics-download');
+  diagnosticSnapshot=null;download.disabled=true;log.textContent='';log.classList.add('hidden');
+  statusEl.textContent='Loading diagnostics…';
+  try{
+    const d=await api('diagnostics');
+    if(seq!==diagnosticLoad)return;
+    if(d.ok!==true||typeof d.version!=='string'||!/^\d{1,4}\.\d{1,4}\.\d{1,4}$/.test(d.version)||!Array.isArray(d.events))throw Error();
+    const events=[];
+    for(const row of d.events.slice(-200)){
+      if(!row||typeof row.time!=='string'||!/^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,6})?(?:Z|\+00:00)$/.test(row.time)||!Number.isFinite(Date.parse(row.time)))continue;
+      if(!diagnosticEvents.has(row.event)||!diagnosticOutcomes.has(row.outcome)||!diagnosticReasons.has(row.reason))continue;
+      events.push({time:row.time,event:row.event,outcome:row.outcome,reason:row.reason});
+    }
+    let text=JSON.stringify({ok:true,version:d.version,events},null,2);
+    // Projected values are ASCII, so code units equal UTF-8 bytes.
+    while(text.length>64*1024){events.shift();text=JSON.stringify({ok:true,version:d.version,events},null,2);}
+    diagnosticSnapshot=text;log.textContent=text;log.classList.remove('hidden');download.disabled=false;
+    statusEl.textContent=events.length?`${events.length} diagnostic event${events.length===1?'':'s'}.`:'No diagnostic events recorded.';
+  }catch{
+    if(seq===diagnosticLoad)statusEl.textContent='Diagnostics are unavailable. Try refreshing the diagnostic log.';
+  }
+}
+function downloadDiagnostics(){
+  if(diagnosticSnapshot===null)return;
+  const url=URL.createObjectURL(new Blob([diagnosticSnapshot],{type:'application/json'}));
+  const link=document.createElement('a');link.href=url;link.setAttribute('download','tsc-diagnostics.json');
+  document.body.append(link);
+  try{link.click();}finally{link.remove();setTimeout(()=>URL.revokeObjectURL(url),1000);}
+}
 async function refresh(){
   const d=await api('state'); const s=d.summary; state.cfg=d.config;
   const settings=d.config?.settings||{};
@@ -67,9 +110,14 @@ async function refresh(){
   renderFresh();
 }
 async function tab(name){
+  if(name!=='install'&&$('key-prompt-select'))closeModal();
+  if(state.tab==='hub'&&name!=='hub'){
+    hubView.browseEpoch++;clearTrackedReview();
+    if(state.hub.plan?.loading){state.hub.plan=null;renderHubPlan();}
+  }
   state.tab=name; document.querySelectorAll('.tab').forEach(e=>e.classList.toggle('active',e.id===`tab-${name}`));document.querySelectorAll('[data-tab]').forEach(e=>e.classList.toggle('active',e.dataset.tab===name));
   [$('page-title').textContent,$('page-sub').textContent]=titles[name];
-  if(name==='fresh')await refresh(); if(name==='mods')await loadMods(); if(name==='scanner')await loadScanner(); if(name==='routes')await loadRoutes();if(name==='missing')await loadMissing();if(name==='keys')await loadKeys();if(name==='settings'){if(!state.cfg)await refresh();settings();await loadRegistry();}if(name==='activity')$('activity-body').innerHTML=activity((await api('activity')).activity);if(name==='install')await loadInstallKeys();if(name==='hub')await openHubTab();if(name==='dashboard')await refresh();
+  if(name==='fresh')await refresh(); if(name==='mods')await loadMods(); if(name==='scanner')await loadScanner(); if(name==='routes')await loadRoutes();if(name==='missing')await loadMissing();if(name==='keys')await loadKeys();if(name==='settings'){if(!state.cfg)await refresh();settings();await loadRegistry();}if(name==='activity')await Promise.all([loadDiagnostics(),api('activity').then(d=>{$('activity-body').innerHTML=activity(d.activity);})]);if(name==='install')await loadInstallKeys();if(name==='hub')await openHubTab();if(name==='dashboard')await refresh();
 }
 const FRESH_TABS=['dashboard','fresh','mods','install','hub','scanner','routes','missing','keys','settings','activity'];
 const FRESH_DEFAULT_TARGET={railworks_root_valid:'settings',baseline_scan_done:'scanner',library_root_configured:'settings',no_legacy_adopted_mods:'mods',first_package_installed:'install'};
@@ -176,12 +224,13 @@ async function submitFreshReset(){
     if(!$('modal').classList.contains('hidden')&&confirmEl)confirmEl.focus();
   }
 }
-async function browse(id,kind='file'){const d=await api('browse',{kind});if(d.path){$(id).value=d.path;if(id==='install-source')$(id).dispatchEvent(new Event('input',{bubbles:true}));}}
+async function browse(id,kind='file'){const d=await api('browse',{kind});if(d.path)$(id).value=d.path;}
 function renderMods(){rows('mods-body','mods-empty',search(state.mods,'mods-search',['name','provider','product','category','version','status']),m=>`<tr><td><div class="cell-main">${esc(m.name)}</div>${esc(m.version)}</td><td>${esc([m.provider,m.product].filter(Boolean).join(' / '))}</td><td>${esc(m.category)}</td><td>${status(m.status)}</td><td class="num">${fmt(m.present_files)} / ${fmt(m.tracked_files)}</td><td class="num">${fmt(m.dependents_count)}</td><td class="num">${fmt(m.missing_refs)}</td><td><div class="btn-row">${btn('Details','detail',m.id)}${m.status==='removed'?'':btn('Verify','verify',m.id)+btn('Update','update',m.id)+btn('Uninstall','remove',m.id,true)}</div></td></tr>`);}
 async function loadMods(){state.mods=(await api(`mods${$('mods-show-removed').checked?'?removed=1':''}`)).mods;renderMods();}
 async function detail(id){
   const d=await api(`mods/${id}`),m=d.mod; const k=(await api('keys')).keys;
   modal(m.name, `<dl class="kv"><dt>Source</dt><dd>${esc(m.source_path)}</dd><dt>Version</dt><dd>${esc(m.version||'Unknown')}</dd><dt>Backups</dt><dd>${d.backups.length}</dd></dl><h3>Route / scenario dependents</h3>${d.dependents.length?table(['Route','Scope','Exact'],d.dependents.map(x=>[esc(x.route_name),esc(x.aggregate?'All-scenarios aggregate':x.scenario_id||'Route'),x.aggregate?pill('Scenario unknown','warn'):'Yes'])):empty('No exact asset matches in saved scans.')}
+  ${m.status==='installed'&&d.files.some(f=>['installed','preexisting','captured_changed'].includes(f.state))?`<div class="btn-row">${btn('Upload to Hub','publish-tracked',m.id)}</div><p class="muted small">Opens a review of the tracked files. Nothing is uploaded yet.</p>`:''}
   <h3>Files</h3>${table(['RailWorks-relative path','Tracking'],d.files.slice(0,1200).map(f=>[esc(f.rel_path),status(f.state)]))}
   ${d.files.length>1200?`<p>First 1,200 of ${fmt(d.files.length)} files.</p>`:''}
   <h3>${esc(m.readme_name||'Readme')}</h3>${d.readme_preview?`<pre class="readme-box">${esc(d.readme_preview)}</pre>`:empty('No text readme stored.')}
@@ -189,7 +238,16 @@ async function detail(id){
   <h3>License key reference</h3><select id="mod-key"><option value="">No key linked</option>${k.map(x=>`<option value="${x.id}" ${x.id===m.key_id?'selected':''}>${esc(x.label)}</option>`).join('')}</select>${btn('Link selected key','key',id)}${btn('Copy linked key','copy-linked',m.key_id||'')}
   ${d.keys.length?`<p class="muted small">Possible matches: ${d.keys.map(x=>esc(x.label)).join(', ')}. Verify before linking.</p>`:''}`);
 }
-async function beginUpdate(id, info={}){const m=(await api(`mods/${id}`)).mod;if(state.plan){try{await api('install/discard',{token:state.plan.token});}catch(e){}}state.update={...info,mod:m};state.plan=null;state.linkKeyId=null;$('install-result').classList.add('hidden');$('install-source').value=info.source||'';for(const x of ['install-target','install-wrapper','install-encoding'])$(x).value='';renderPlan();await tab('install');$('install-source').focus();}
+async function beginUpdate(id, info={}){
+ if(activeInstallItem()||install.committing||install.browsing)throw Error('Finish or cancel the current install queue before starting an update.');
+ const generation=install.generation, m=(await api(`mods/${id}`)).mod;
+ if(generation!==install.generation||activeInstallItem()||install.committing||install.browsing)return;
+ invalidateInstallPreview();clearInstallOptions();install.queue=[];install.index=0;install.notice='';install.cancelRequested=false;
+ state.update={...info,mod:m,boundSource:info.source||null};
+ $('install-result').classList.add('hidden');setInstallSource(info.source||'');renderPlan();syncInstallControls();
+ const openedGeneration=install.generation;
+ await tab('install');if(state.tab==='install'&&openedGeneration===install.generation&&!install.browsing)$('install-source').focus();
+}
 async function modAction(a,id){
   if(a==='detail')return detail(id);
   if(a==='verify'){const {result:r}=await api(`mods/${id}/verify`,{});modal('Verify files',`<p>${r.ok} unchanged · ${r.missing} missing · ${r.modified} modified · ${r.files.filter(f=>f.status==='unreadable').length} unreadable</p>${table(['File','Status'],r.files.filter(f=>f.status!=='ok').map(f=>[esc(f.rel_path),status(f.status)]))}`);return loadMods();}
@@ -245,13 +303,40 @@ function askKey(message){
   });
 }
 
-/* ---------- Hub tab (S6-03) ---------- */
+/* ---------- Hub browsing and publishing ---------- */
 let hubParseTimer=null;
+const hubView={mode:'browse',settingsPending:false,listGeneration:0,browseEpoch:0,rawUploading:false};
+const tracked={generation:0,phase:'idle',modId:null,review:null,scope:null,expiresAt:0,timer:null};
+const trackedReviewWindow=5*60*1000; // Local upper bound; the backend enforces expiry too.
 function hubSettings(){
   const cfg=state.cfg||{},s=cfg.settings||{};
   return {url:String(s.hub_url??cfg.hub_url??'').trim(),tokenSet:!!(s.hub_token_set??cfg.hub_token_set??false)};
 }
 function hubConfigured(){const h=hubSettings();return !!(h.url&&h.tokenSet);}
+function hubDestination(value=hubSettings().url){
+  try{
+    const u=new URL(value);
+    if(!/^https?:$/.test(u.protocol)||u.username||u.password)return '';
+    const authority=/^https?:\/\/([^/?#]+)/i.exec(value)?.[1]||'';
+    const explicitPort=/(?::(\d+))$/.exec(authority)?.[1];
+    return u.port||!explicitPort?u.host:`${u.hostname}:${Number(explicitPort)}`;
+  }catch{return '';}
+}
+function renderHubMode(){
+  for(const mode of ['browse','publish']){
+    const selected=hubView.mode===mode,button=$(`hub-mode-${mode}`);
+    button.setAttribute('aria-pressed',String(selected));button.classList.toggle('btn-primary',selected);
+    $(`hub-${mode}-view`).classList.toggle('hidden',!selected);
+  }
+  syncHubPublicationControls();
+}
+function changeHubMode(mode){
+  if(hubView.mode===mode)return;
+  if(mode==='browse')clearTrackedReview();
+  else if(state.hub.plan?.loading){state.hub.plan=null;renderHubPlan();}
+  hubView.browseEpoch++;
+  hubView.mode=mode;renderHubMode();
+}
 function renderHubConnection(){
   const {url,tokenSet}=hubSettings();
   const pillEl=$('hub-status-pill');
@@ -262,15 +347,131 @@ function renderHubConnection(){
     else if(tokenSet){tone='warn';text='URL missing';}
     pillEl.className=`pill pill-${tone}`;pillEl.textContent=text;
   }
+  $('hub-destination').textContent=`Destination: ${hubDestination()||'not set'}`;
   const detail=$('hub-conn-detail');
-  if(detail)detail.textContent=url?(tokenSet?`URL: ${url} · token stored (never shown)`:`URL: ${url} · no token stored`):(tokenSet?'A token is stored; enter the hub URL.':'Enter the hub URL and token, then save.');
+  if(detail)detail.textContent=url?(tokenSet?'Hub URL saved · token stored (never shown)':'Hub URL saved · no token stored'):(tokenSet?'A token is stored; enter the hub URL.':'Enter the hub URL and token, then save.');
   const urlEl=$('hub-url');
   if(urlEl&&document.activeElement!==urlEl)urlEl.value=url;
   const tok=$('hub-token');
   if(tok){tok.placeholder=tokenSet?'Stored — leave blank to keep':'Paste the hub API token';if(tokenSet)tok.value='';}
-  if($('hub-forget'))$('hub-forget').disabled=!tokenSet;
-  if($('hub-test'))$('hub-test').disabled=!(url&&tokenSet);
+  syncHubPublicationControls();
   if($('hub-mods-refresh'))$('hub-mods-refresh').disabled=!(url&&tokenSet);
+}
+function trackedScope(){
+  const {url,tokenSet}=hubSettings();
+  return JSON.stringify([url,tokenSet,state.cfg?.settings?.railworks_root||'']);
+}
+function syncHubPublicationControls(){
+  const publishing=tracked.phase==='uploading'||hubView.rawUploading, busy=publishing||hubView.settingsPending;
+  $('hub-save').disabled=busy;
+  $('hub-forget').disabled=busy||!hubSettings().tokenSet;
+  $('hub-test').disabled=hubView.settingsPending||!hubConfigured();
+  $('hub-upload-btn').disabled=busy||!hubConfigured()||hubView.mode!=='publish';
+  const inPublish=state.tab==='hub'&&hubView.mode==='publish';
+  const reviewControls=tracked.phase==='ready'||tracked.phase==='uploading';
+  const rights=$('hub-tracked-rights');
+  if(rights)rights.disabled=busy||!inPublish||tracked.phase!=='ready';
+  const upload=$('hub-tracked-upload');
+  upload.classList.toggle('hidden',!reviewControls);
+  upload.disabled=!inPublish||busy||tracked.phase!=='ready'||!hubConfigured()||!rights?.checked;
+  $('hub-tracked-retry').classList.toggle('hidden',tracked.phase!=='error'||!tracked.modId);
+  $('hub-tracked-retry').disabled=!inPublish||busy||!hubConfigured();
+  $('hub-tracked-cancel').classList.toggle('hidden',!['loading','ready','error'].includes(tracked.phase));
+  $('hub-tracked-go-mods').classList.toggle('hidden',['loading','ready','uploading'].includes(tracked.phase));
+}
+function showTrackedStatus(message,focus=false){
+  const status=$('hub-tracked-status');status.textContent=message;
+  if(focus&&state.tab==='hub'&&hubView.mode==='publish')status.focus();
+}
+function clearTrackedReview(message='',focus=false,force=false){
+  if(tracked.phase==='uploading'&&!force)return;
+  clearTimeout(tracked.timer);tracked.timer=null;tracked.expiresAt=0;
+  tracked.generation++;tracked.phase='idle';tracked.modId=null;tracked.review=null;tracked.scope=null;
+  const box=$('hub-tracked-review');box.replaceChildren();box.classList.add('hidden');
+  syncHubPublicationControls();showTrackedStatus(message,focus);
+}
+function invalidateTrackedReview(message,focus=true){
+  if(!tracked.modId||tracked.phase==='uploading')return;
+  const id=tracked.modId;clearTrackedReview();tracked.modId=id;tracked.phase='error';
+  syncHubPublicationControls();showTrackedStatus(message,focus);
+}
+function renderTrackedReview(review){
+  const box=$('hub-tracked-review');
+  const list=review.files.map(file=>`<li>${esc(file)}</li>`).join('');
+  box.innerHTML=`<h3 id="hub-tracked-review-title" tabindex="-1">${esc(review.name)}${review.version?` · ${esc(review.version)}`:''}</h3>
+    <dl class="kv"><dt>Destination</dt><dd>${esc(hubDestination())}</dd><dt>Tracked files</dt><dd>${fmt(review.file_count)}</dd><dt>Total file size</dt><dd>${bytes(review.total_bytes)}</dd></dl>
+    ${list?`<ul class="hub-review-files" aria-label="Tracked file paths" tabindex="0">${list}</ul>`:''}
+    ${review.files_truncated?`<p class="muted small">Showing ${fmt(review.files.length)} of ${fmt(review.file_count)} tracked files. The upload includes all verified tracked files.</p>`:''}
+    <p>Only the mod’s verified tracked files will be packaged; this does not scan for other files or reuse the original installer. Anyone with access to this Hub may be able to download the package.</p>
+    <label class="check"><input id="hub-tracked-rights" type="checkbox"> I am permitted to redistribute these files to this Hub.</label>`;
+  box.classList.remove('hidden');$('hub-tracked-rights').addEventListener('change',syncHubPublicationControls);
+}
+async function reviewTrackedMod(value,{fromDetails=false}={}){
+  const id=Number(value);
+  if(!Number.isSafeInteger(id)||id<=0||tracked.phase==='uploading'||hubView.settingsPending)return;
+  if(!fromDetails&&(state.tab!=='hub'||hubView.mode!=='publish'||tracked.phase!=='error'))return;
+  if(fromDetails){
+    closeModal();changeHubMode('publish');void tab('hub').catch(()=>{});
+    $('hub-tracked-title').focus();
+  }
+  clearTrackedReview();tracked.modId=id;
+  if(!hubConfigured()||!hubDestination()){
+    tracked.phase='error';syncHubPublicationControls();showTrackedStatus('Configure and save a valid Hub URL and token before reviewing an upload.',true);
+    $('hub-connection-settings').open=true;return;
+  }
+  const generation=tracked.generation,scope=trackedScope(),expiresAt=Date.now()+trackedReviewWindow;
+  tracked.phase='loading';syncHubPublicationControls();
+  showTrackedStatus('Checking the tracked files for review…',!fromDetails);
+  const stillCurrent=()=>tracked.generation===generation&&state.tab==='hub'&&hubView.mode==='publish';
+  try{
+    const {review}=await api('hub/upload/tracked/preview',{mod_id:id});
+    if(!stillCurrent())return;
+    if(scope!==trackedScope())throw Error('The Hub settings changed. Review the mod again.');
+    const protocol=new URL(hubSettings().url).protocol;
+    if(!review||Number(review.id)!==id||typeof review.review_id!=='string'||!/^[a-f0-9]{32}$/.test(review.review_id)||
+      typeof review.destination!=='string'||/[/?#@\\]/.test(review.destination)||hubDestination(`${protocol}//${review.destination}`)!==hubDestination()||
+      typeof review.name!=='string'||!Number.isSafeInteger(review.file_count)||review.file_count<=0||!Number.isSafeInteger(review.total_bytes)||review.total_bytes<0||
+      !Array.isArray(review.files)||!review.files.every(file=>typeof file==='string'))throw Error('The manager returned an invalid tracked-file review. Review the mod again.');
+    if(Date.now()>=expiresAt)throw Error('That upload review expired. Review the mod again.');
+    tracked.phase='ready';tracked.review=review;tracked.scope=scope;tracked.expiresAt=expiresAt;
+    tracked.timer=setTimeout(()=>{
+      if(stillCurrent()&&tracked.phase==='ready'){
+        const here=$('hub-tracked-review').contains(document.activeElement)||document.activeElement===$('hub-tracked-upload');
+        invalidateTrackedReview('That upload review expired. Review the mod again.',here);
+      }
+    },expiresAt-Date.now());
+    renderTrackedReview(review);syncHubPublicationControls();
+    showTrackedStatus('Review ready. Check the files and confirm your redistribution rights before uploading.');
+    if(!fromDetails&&document.activeElement===$('hub-tracked-status'))$('hub-tracked-review-title').focus();
+  }catch(e){
+    if(!stillCurrent())return;
+    const focus=document.activeElement===$(fromDetails?'hub-tracked-title':'hub-tracked-status');
+    tracked.phase='error';syncHubPublicationControls();showTrackedStatus(e.message||'The tracked files could not be reviewed.',focus);
+  }
+}
+async function uploadTrackedMod(){
+  if(state.tab!=='hub'||hubView.mode!=='publish'||tracked.phase!=='ready'||!$('hub-tracked-rights')?.checked||hubView.settingsPending||hubView.rawUploading)return;
+  const {review}=tracked;
+  if(Date.now()>=tracked.expiresAt){invalidateTrackedReview('That upload review expired. Review the mod again.');return;}
+  if(!hubConfigured()||tracked.scope!==trackedScope()){
+    invalidateTrackedReview('The Hub settings changed. Review the destination again before uploading.');return;
+  }
+  clearTimeout(tracked.timer);tracked.timer=null;
+  tracked.phase='uploading';tracked.review=null;tracked.scope=null;syncHubPublicationControls();
+  showTrackedStatus('Uploading the confirmed tracked files. You can check the result here when it finishes.',true);
+  let r;
+  try{r=await apiStatus('hub/upload/tracked',{review_id:review.review_id,confirm_rights:true});}
+  catch{}
+  if(r?.status>=200&&r.status<300&&r.data.ok===true&&r.data.mod){
+    clearTrackedReview(`Uploaded ${review.name} to the Hub. The local install was not changed.`,true,true);
+    toast('Tracked mod uploaded to the Hub.');void loadHubMods();
+  }else{
+    const id=tracked.modId;
+    clearTrackedReview('',false,true);tracked.phase='error';tracked.modId=id;syncHubPublicationControls();
+    const message=r?.data?.error||'The upload result could not be confirmed. Check the Hub listing before trying again.';
+    showTrackedStatus(`${message} A new review and confirmation are required.`,true);
+    if(state.tab!=='hub'||hubView.mode!=='publish')toast('Tracked upload did not report success. Check Hub → Publish.','err');
+  }
 }
 function normalizeDep(d){
   if(d&&typeof d==='object')return {slug:String(d.slug??d.id??''),name:String(d.name??d.slug??''),missing:!!d.missing};
@@ -299,7 +500,7 @@ function renderHubMods(){
   if(!h.url||!h.tokenSet)text='Save the hub URL and token, then refresh to list remote mods.';
   else if(state.hub.loading)text='Loading remote mods…';
   else if(state.hub.modsError)text='Remote mods could not be loaded.';
-  else if(!state.hub.mods.length)text='No mods on the hub yet. Upload a package below.';
+  else if(!state.hub.mods.length)text='No packages are ready to install. Use Publish to upload a package.';
   else if(!list.length)text='No remote mods match your search.';
   emptyEl.textContent=text;emptyEl.classList.toggle('hidden',!text);
 }
@@ -314,6 +515,12 @@ function markHubModSelection(){
 }
 function focusHubDetailTitle(){const t=$('hub-mod-detail-title');if(t&&typeof t.focus==='function'){try{t.focus();}catch(e){}}}
 function selectedHubMod(){return (state.hub.mods||[]).find(m=>String(m.id)===String(state.hub.selectedId))||null;}
+function syncHubDetailInstall(){
+  const button=$('hub-mod-detail').querySelector('[data-act=hub-install]');
+  if(!button)return;
+  const plan=state.hub.plan;
+  button.disabled=state.hub.installing||!!(plan&&String(plan.modId)===button.dataset.id&&(plan.loading||!plan.error&&!plan.installable));
+}
 function hubDepChip(d){return pill(d.missing?`${d.name||d.slug} · missing`:(d.name||d.slug),d.missing?'bad':'muted');}
 function renderHubDetail(){
   const box=$('hub-mod-detail');if(!box)return;
@@ -327,8 +534,9 @@ function renderHubDetail(){
   <h3>Dependencies</h3>${m.dependencies.length?`<div class="chip-row">${m.dependencies.map(hubDepChip).join('')}</div>`:'<p class="muted small">No dependencies recorded for this mod.</p>'}
   <div class="btn-row" style="margin-top:12px">
     <button class="btn btn-primary" data-act="hub-plan" data-id="${esc(m.id)}"${busy?' disabled':''}>Preview dependency plan</button>
-    <button class="btn" data-act="hub-install" data-id="${esc(m.id)}"${busy?' disabled aria-busy="true"':''}>${busy?'Installing…':'Install with dependencies'}</button>
+    <button class="btn" data-act="hub-install" data-id="${esc(m.id)}" aria-describedby="hub-plan-status"${busy?' disabled aria-busy="true"':''}>${busy?'Installing…':'Install with dependencies'}</button>
   </div>`;
+  syncHubDetailInstall();
 }
 function normalizePlanResponse(d,modId){
   const p=(d&&d.plan)||d||{};
@@ -337,14 +545,25 @@ function normalizePlanResponse(d,modId){
     const flag=x.installed===true||x.already_installed===true||x.installed===1;
     const notFlag=x.installed===false||x.already_installed===false||x.installed===0;
     const installed=sha&&state.hub.localShas.has(sha)?true:(flag?true:(notFlag?false:null));
-    return {...x,id:x.id??x.mod_id??'',slug:String(x.slug??x.mod_slug??''),name:String(x.name||x.display_name||x.slug||'Unnamed mod'),version:String(x.version||''),size:Number(x.size_bytes??x.size??0)||0,sha256:sha,installed,selected:x.selected===true,index:i};
+    return {...x,id:x.id??x.mod_id??'',slug:String(x.slug??x.mod_slug??''),name:String(x.name||x.display_name||x.slug||'Unnamed mod'),version:String(x.version||''),size:Number(x.size_bytes??x.size??0)||0,sha256:sha,installed,state:String(x.state||''),selected:x.selected===true,index:i};
   }):[];
   if(mods.length&&!mods.some(x=>x.selected)){const hit=mods.find(x=>String(x.id)===String(modId));if(hit)hit.selected=true;else mods[mods.length-1].selected=true;}
-  return {installable:p.installable!==false,mods,missing:Array.isArray(p.missing)?p.missing:[],cycle:Array.isArray(p.cycle)?p.cycle:[],error:'',modId:String(modId),name:hubModLabel(modId)};
+  const missing=Array.isArray(p.missing)?p.missing:[],cycle=Array.isArray(p.cycle)?p.cycle:[];
+  const notUploaded=mods.filter(m=>m.state==='reserved').map(m=>m.name);
+  return {installable:p.installable!==false&&!notUploaded.length&&!missing.length&&!cycle.length,mods,missing,cycle,notUploaded,error:'',modId:String(modId),name:hubModLabel(modId)};
 }
 function hubModLabel(id){const m=(state.hub.mods||[]).find(x=>String(x.id)===String(id));return m?m.name:String(id);}
 const planLabel=x=>x&&typeof x==='object'?String(x.name||x.slug||x.id||''):String(x??'');
 const planSlug=x=>x&&typeof x==='object'?String(x.slug||x.name||x.id||''):String(x??'');
+function hubPlanBlockers(plan){
+  const missing=plan.missing.map(planLabel).filter(Boolean),cycle=plan.cycle.map(planSlug).filter(Boolean);
+  const notUploaded=plan.notUploaded||[];
+  return [
+    notUploaded.length?`Package${notUploaded.length===1?'':'s'} not yet uploaded: ${notUploaded.join(', ')}. Upload ${notUploaded.length===1?'it':'them'} in Hub → Publish, then refresh the plan.`:'',
+    missing.length?`Missing dependencies: ${missing.join(', ')}. Add the missing dependencies in Hub → Publish, then refresh the plan.`:'',
+    cycle.length?`Dependency cycle: ${cycle.join(' → ')}. Ask a Hub maintainer to correct the dependency links, then refresh the plan.`:''
+  ].filter(Boolean);
+}
 async function loadInstalledShas(){
   try{
     const d=await api('mods');
@@ -355,9 +574,11 @@ async function loadInstalledShas(){
 async function loadHubModRecord(id){
   const m=selectedHubMod();
   if(!m||m.localised_raw||m._detailTried)return;
+  const epoch=hubView.browseEpoch;
   m._detailTried=true;
   try{
     const d=await api(`hub/mods/${encodeURIComponent(id)}`);
+    if(epoch!==hubView.browseEpoch){m._detailTried=false;return;}
     const rec=d.mod||d;
     if(rec&&typeof rec==='object'){
       const idx=(state.hub.mods||[]).findIndex(x=>String(x.id)===String(id));
@@ -372,13 +593,19 @@ async function loadHubModRecord(id){
   }catch(e){}
 }
 async function loadHubPlan(id){
-  if(!state.hub.shasLoaded)await loadInstalledShas();
-  state.hub.plan={loading:true,modId:String(id),mods:[],missing:[],cycle:[],installable:false};
+  const epoch=hubView.browseEpoch;
+  const pending={loading:true,modId:String(id),mods:[],missing:[],cycle:[],installable:false};
+  state.hub.plan=pending;
   renderHubPlan();
+  const current=()=>state.hub.plan===pending&&epoch===hubView.browseEpoch;
   try{
+    if(!state.hub.shasLoaded)await loadInstalledShas();
+    if(!current())return null;
     const d=await api(`hub/mods/${encodeURIComponent(id)}/plan`);
+    if(!current())return null;
     state.hub.plan=normalizePlanResponse(d,id);
   }catch(e){
+    if(!current())return null;
     state.hub.plan={error:e.message||'Could not load the dependency plan.',modId:String(id),mods:[],missing:[],cycle:[],installable:false};
   }
   renderHubPlan();return state.hub.plan;
@@ -386,19 +613,20 @@ async function loadHubPlan(id){
 function renderHubPlan(){
   const box=$('hub-plan');if(!box)return;
   const plan=state.hub.plan;
-  if(!plan){box.classList.add('hidden');box.innerHTML='';return;}
+  syncHubDetailInstall();
+  const blockers=plan&&!plan.loading&&!plan.error?hubPlanBlockers(plan):[];
+  const summary=!plan?'':plan.loading?'Loading the dependency plan…':plan.error?'Dependency plan unavailable.':plan.closed?(plan.installable?'Dependency plan closed.':'Not installable. Preview the dependency plan for details.'):plan.installable?'Dependency plan ready.':'Not installable. Review the dependency blockers below.';
+  if($('hub-plan-status').textContent!==summary)$('hub-plan-status').textContent=summary;
+  if(!plan||plan.closed){box.classList.add('hidden');box.innerHTML='';return;}
   box.classList.remove('hidden');
   if(plan.loading){box.innerHTML='<div class="card"><div class="card-head"><h2>Dependency plan</h2></div><p class="muted"><span class="spinner"></span>Loading the dependency plan…</p></div>';return;}
   if(plan.error){box.innerHTML=`<div class="card"><div class="card-head"><h2>Dependency plan</h2>${pill('Unavailable','bad')}</div><div class="banner banner-bad">${esc(plan.error)}</div></div>`;return;}
   const busy=state.hub.installing;
-  const rows=plan.mods.map((m,i)=>[String(i+1),m.selected?pill('Selected','accent'):pill('Dependency','muted'),`<div class="cell-main">${esc(m.name)}</div><div class="cell-sub mono">${esc(m.slug||'—')}</div>`,esc(m.version||'—'),bytes(m.size),m.installed===true?pill('Already installed','ok'):m.installed===false?'No':'—']);
-  const missing=plan.missing.map(planLabel).filter(Boolean);
-  const cycle=plan.cycle.map(planSlug).filter(Boolean);
+  const rows=plan.mods.map((m,i)=>[String(i+1),m.selected?pill('Selected','accent'):pill('Dependency','muted'),`<div class="cell-main">${esc(m.name)}${m.state==='reserved'?` ${pill('Not yet uploaded','warn')}`:''}</div><div class="cell-sub mono">${esc(m.slug||'—')}</div>`,esc(m.version||'—'),bytes(m.size),m.installed===true?pill('Already installed','ok'):m.installed===false?'No':'—']);
   box.innerHTML=`<div class="card"><div class="card-head"><h2>Dependency plan${plan.name?` for ${esc(plan.name)}`:''}</h2>${plan.installable?pill('Installable','ok'):pill('Not installable','bad')}</div>
-  ${missing.length?banner(`Missing dependencies: ${missing.join(', ')}. Upload the missing dependencies to the hub first.`,'bad'):''}
-  ${cycle.length?banner(`Dependency cycle: ${cycle.join(' → ')}`,'bad'):''}
+  ${blockers.map(text=>banner(text,'bad')).join('')}
   ${rows.length?table(['Order','Role','Mod','Version','Size','Already installed'],rows):empty('The plan did not list any mods.')}
-  <p class="muted small">${plan.installable?'Dependencies install first and the selected mod last. A mod whose package SHA-256 is already installed locally is skipped. If one step fails, the install stops and earlier completed steps are not rolled back.':'Fix the missing or cyclic dependencies before installing. Nothing will be downloaded yet.'}</p>
+  <p class="muted small">${plan.installable?'Dependencies install first and the selected mod last. A mod whose package SHA-256 is already installed locally is skipped. If one step fails, the install stops and earlier completed steps are not rolled back.':`${blockers.length?'':'The Hub reports that this plan is not installable. Refresh the plan to check again. '}Nothing will be downloaded yet.`}</p>
   <div class="btn-row"><button class="btn btn-primary" data-act="hub-install" data-id="${esc(plan.modId)}"${(!plan.installable||busy)?' disabled':''}${busy?' aria-busy="true"':''}>${busy?'Installing…':'Install with dependencies'}</button><button class="btn" data-act="hub-plan-close"${busy?' disabled':''}>Close plan</button></div>
   <div id="hub-install-progress">${busy?`<div class="banner"><span class="spinner"></span>Installing in order: ${plan.mods.map(m=>esc(m.name)).join(' → ')}. Results for each mod appear below when the install finishes.</div>`:''}</div></div>`;
 }
@@ -423,15 +651,17 @@ function renderHubInstallResult(){
   ${table(['Order','Mod','Result','Detail'],tableRows)}`;
 }
 async function installHubMod(id){
-  if(state.hub.installing)return;
+  if(state.hub.installing||state.hub.plan?.loading)return;
+  const epoch=hubView.browseEpoch;
   let plan=state.hub.plan&&String(state.hub.plan.modId)===String(id)&&!state.hub.plan.error&&!state.hub.plan.loading?state.hub.plan:null;
   if(!plan)plan=await loadHubPlan(id);
-  if(!plan||plan.error||plan.loading)return;
-  if(!plan.installable){toast('This mod is not installable: fix the missing or cyclic dependencies first.','err');return;}
+  if(!plan||plan.error||plan.loading||state.hub.installing||epoch!==hubView.browseEpoch)return;
+  if(!plan.installable){syncHubDetailInstall();toast('This mod is not installable. See the dependency plan for details.','err');return;}
   const deps=Math.max(0,plan.mods.length-1);
   const name=hubModLabel(id);
   if(!confirm(`Install ${name}${deps?` and ${deps} dependenc${deps===1?'y':'ies'}`:''}? Dependencies install first; packages already installed locally are skipped.`))return;
   const m=(state.hub.mods||[]).find(x=>String(x.id)===String(id));
+  plan.closed=false;
   state.hub.installing=true;state.hub.results=null;
   renderHubDetail();renderHubPlan();renderHubInstallResult();
   try{
@@ -487,31 +717,43 @@ async function parseHubLocalised(){
   }
 }
 async function loadHubMods(){
-  const h=hubSettings();
+  const h=hubSettings(),generation=++hubView.listGeneration;
+  const current=()=>generation===hubView.listGeneration&&h.url===hubSettings().url&&h.tokenSet===hubSettings().tokenSet;
   if(!h.url||!h.tokenSet){state.hub.mods=[];state.hub.modsError='';state.hub.loading=false;renderHubMods();renderHubDetail();renderHubPlan();renderHubUploadDeps();return;}
   state.hub.loading=true;renderHubMods();
   try{
     const d=await api('hub/mods');
+    if(!current())return;
     const raw=Array.isArray(d)?d:Array.isArray(d.mods)?d.mods:(d.mods&&Array.isArray(d.mods.mods)?d.mods.mods:[]);
-    state.hub.mods=raw.map(normalizeHubMod);state.hub.modsError='';
+    state.hub.mods=raw.map(normalizeHubMod).filter(m=>m.state==='ready');state.hub.modsError='';
   }catch(e){
+    if(!current())return;
     state.hub.mods=[];state.hub.modsError=e.message||'Could not load remote mods.';
-  }finally{state.hub.loading=false;}
+  }finally{if(current())state.hub.loading=false;}
   renderHubMods();renderHubDetail();renderHubPlan();renderHubUploadDeps();
 }
 async function openHubTab(){
-  renderHubConnection();renderHubUploadDeps();
+  renderHubMode();renderHubConnection();renderHubUploadDeps();
   if(state.hub.parsed)renderHubParsed(state.hub.parsed);
   await loadInstalledShas();
   await loadHubMods();
 }
+async function mutateHubSettings(payload){
+  if(hubView.settingsPending||hubView.rawUploading||tracked.phase==='uploading')return false;
+  invalidateTrackedReview('Review the Hub destination again after changing connection settings.',false);
+  hubView.settingsPending=true;hubView.listGeneration++;hubView.browseEpoch++;state.hub.loading=false;syncHubPublicationControls();
+  try{
+    const d=await api('settings',payload);
+    if(d.config)state.cfg=d.config;
+    return true;
+  }finally{hubView.settingsPending=false;syncHubPublicationControls();}
+}
 async function saveHub(){
   const url=val('hub-url'),token=val('hub-token');
-  if(url&&!/^https?:\/\//i.test(url))throw Error('Hub URL must start with http:// or https://.');
+  if(url&&!hubDestination(url))throw Error('Enter a valid HTTP or HTTPS Hub URL without credentials.');
   const payload={hub_url:url};
   if(token)payload.hub_token=token;
-  const d=await api('settings',payload);
-  if(d.config)state.cfg=d.config;
+  if(!await mutateHubSettings(payload))return;
   $('hub-token').value='';
   state.hub.mods=[];state.hub.modsError='';state.hub.selectedId=null;state.hub.plan=null;state.hub.results=null;
   $('hub-test-result').innerHTML='';
@@ -531,8 +773,7 @@ async function testHubConnection(){
 }
 async function forgetHubToken(){
   if(!confirm('Forget the stored hub token? The hub URL stays saved, but you must enter the token again to use the hub.'))return;
-  const d=await api('settings',{hub_token_clear:true});
-  if(d.config)state.cfg=d.config;
+  if(!await mutateHubSettings({hub_token_clear:true}))return;
   $('hub-token').value='';
   state.hub.mods=[];state.hub.modsError='';state.hub.selectedId=null;state.hub.plan=null;state.hub.results=null;
   $('hub-test-result').innerHTML='';
@@ -540,6 +781,7 @@ async function forgetHubToken(){
   toast('Stored hub token removed.');
 }
 async function uploadHubPackage(){
+  if(state.tab!=='hub'||hubView.mode!=='publish'||hubView.rawUploading||hubView.settingsPending||tracked.phase==='uploading')return;
   const prog=$('hub-upload-progress'),res=$('hub-upload-result');
   const pathValue=val('hub-upload-path');
   if(!pathValue)throw Error('Choose a local package path first.');
@@ -550,6 +792,7 @@ async function uploadHubPackage(){
   if(deps.length)payload.dependencies=deps;
   const localised=$('hub-upload-localised').value;
   if(localised.trim())payload.localised=localised;
+  hubView.rawUploading=true;syncHubPublicationControls();
   res.innerHTML='';
   if(prog){prog.classList.remove('hidden');prog.innerHTML=`<span class="spinner"></span>Uploading ${esc(pathValue.split(/[\\/]/).pop()||'package')} to the hub…`;}
   try{
@@ -559,7 +802,7 @@ async function uploadHubPackage(){
       const label=mod.name||payload.name||payload.path.split(/[\\/]/).pop();
       res.innerHTML=`<div class="banner banner-ok">Uploaded <b>${esc(label)}</b>${mod.slug?` (${esc(mod.slug)})`:''} to the hub.</div>`;
       for(const id of ['hub-upload-path','hub-upload-name','hub-upload-version','hub-upload-provider','hub-upload-product','hub-upload-category','hub-upload-localised'])$(id).value='';
-      clearHubUploadDeps();
+      clearHubUploadDeps();$('hub-upload-options').open=false;
       state.hub.parseSeq++;resetHubParsed();
       await loadHubMods();
       toast('Package uploaded to the hub.');
@@ -577,16 +820,23 @@ async function uploadHubPackage(){
     throw e;
   }finally{
     if(prog){prog.classList.add('hidden');prog.innerHTML='';}
+    hubView.rawUploading=false;syncHubPublicationControls();
   }
 }
 async function hubAction(a,id){
+  if(state.tab!=='hub'||hubView.mode!=='browse')return;
   if(a==='hub-mod'){
     state.hub.selectedId=id;state.hub.plan=null;state.hub.results=null;
     markHubModSelection();renderHubDetail();renderHubPlan();renderHubInstallResult();focusHubDetailTitle();
     void loadHubModRecord(id);
   }
   if(a==='hub-plan'){state.hub.results=null;renderHubInstallResult();await loadHubPlan(id);}
-  if(a==='hub-plan-close'){state.hub.plan=null;renderHubPlan();}
+  if(a==='hub-plan-close'){
+    if(state.hub.plan)state.hub.plan.closed=true;
+    renderHubPlan();
+    const opener=$('hub-mod-detail').querySelector('[data-act=hub-plan]:not([disabled])');
+    if(opener)opener.focus();else focusHubDetailTitle();
+  }
   if(a==='hub-install'){await installHubMod(id);}
 }
 
@@ -595,79 +845,276 @@ function renderPlan(){
  box.classList.toggle('hidden',!p&&!u);
  if(!p){box.innerHTML=u?`<div class="card">Updating <b>${esc(u.mod.name)}</b>. Choose the replacement package. ${btn('Cancel update','cancel','')}</div>`:'';return;}
  const m=u?.mod||p.detected, conflicts=p.files.filter(f=>f.conflict.exists).length;
- box.innerHTML=`<div class="card"><div class="card-head"><h2>${u?'Update preview':'Install preview'}</h2>${pill(p.source_type,'accent')}</div>
+ box.innerHTML=`<div class="card"><div class="card-head"><h2 id="install-preview-title" tabindex="-1">${u?'Update preview':'Install preview'}</h2>${pill(p.source_type,'accent')}</div>
  <p class="muted mono">${esc(p.source)} → ${esc(state.cfg?.settings.railworks_root||'RailWorks not selected')}</p><p>${fmt(p.file_count)} mapped files · ${bytes(p.total_size)} · ${fmt(conflicts)} existing paths</p>${p.update?`<p>Update target: <b>${esc(p.update.name)}</b> (installed ${esc(p.update.installed_version||'unknown')} → ${esc(p.update.new_version||'unknown')})</p>${p.update.withdraw.length?`<details><summary>${p.update.withdraw.length} old file(s) will be withdrawn after a successful copy</summary>${table(['Withdrawn path'],p.update.withdraw.map(x=>[esc(x)]))}</details>`:''}`:''}
  ${p.warnings.map(w=>banner(w)).join('')}
  ${p.needs_run?banner('Only run an installer you trust. Use the vendor’s normal prompts for your serial: the manager cannot fill in a vendor installer automatically. Copy the key under License keys and paste it when the installer asks. Changes to existing files, registry entries, and files outside the game tree cannot be undone by this manager.'):''}
  <div class="grid-2 preview-meta"><label class="field">Name<input id="p-name" value="${esc(m.name)}"></label><label class="field">Version<input id="p-version" value="${esc(u?.version||p.detected.version||m.version)}"></label>
  <label class="field">Provider<input id="p-provider" value="${esc(m.provider)}"></label><label class="field">Product<input id="p-product" value="${esc(m.product)}"></label>
  <label class="field">Category<select id="p-category">${['freeware','payware'].map(c=>`<option ${c===m.category?'selected':''}>${c}</option>`).join('')}</select></label>
- <label class="field">Existing local key<select id="p-key"><option value="">None</option>${state.keys.map(k=>`<option value="${k.id}" ${(state.linkKeyId!=null?String(k.id)===String(state.linkKeyId):k.id===m.key_id)?'selected':''}>${esc(k.label)}</option>`).join('')}</select></label></div>
+ <label class="field">Existing local key<select id="p-key"><option value="">None</option>${state.keys.map(k=>`<option value="${k.id}" ${(state.linkKeyId!=null?String(k.id)===String(state.linkKeyId):u&&k.id===m.key_id)?'selected':''}>${esc(k.label)}</option>`).join('')}</select></label></div>
  <label class="field">Notes<textarea id="p-notes" rows="2">${esc(m.notes||'')}</textarea></label>
  <label class="check"><input id="p-license" type="checkbox" ${(p.license_required||m.license_required)?'checked':''}> Requires a vendor key</label>
  ${p.readme?`<details open><summary>${esc(p.readme_name||'Readme')}</summary><pre class="readme-box">${esc(p.readme)}</pre></details>`:''}
  ${p.docs?.filter(d=>d.binary).length?`<p>Open these documents from the original package: ${p.docs.filter(d=>d.binary).map(d=>esc(d.path)).join(', ')}</p>`:''}
- ${p.needs_run?'':`<label class="check"><input id="p-overwrite" type="checkbox" ${state.cfg?.settings.overwrite_on_install==='1'?'checked':''}> Replace conflicting unowned files (with backups)</label>${table(['Source','Destination','Size','Current file'],p.files.slice(0,1200).map(f=>[esc(f.source),esc(f.target),bytes(f.size),f.conflict.blocked?pill('Blocked destination','bad'):f.conflict.exists?pill(f.conflict.owner||'Existing','warn'):'—']))}${p.files.length>1200?`<p>First 1,200 of ${fmt(p.files.length)} mapped files.</p>`:''}${p.excluded?.length?`<details><summary>${p.excluded.length} excluded files</summary>${table(['Name','Reason'],p.excluded.slice(0,150).map(f=>[esc(f.source),esc(f.reason)]))}</details>`:''}`}
+ ${p.needs_run?'':`<label class="check"><input id="p-overwrite" type="checkbox" ${!activeInstallItem()&&state.cfg?.settings.overwrite_on_install==='1'?'checked':''}> Replace conflicting unowned files (with backups)</label>${table(['Source','Destination','Size','Current file'],p.files.slice(0,1200).map(f=>[esc(f.source),esc(f.target),bytes(f.size),f.conflict.blocked?pill('Blocked destination','bad'):f.conflict.exists?pill(f.conflict.owner||'Existing','warn'):'—']))}${p.files.length>1200?`<p>First 1,200 of ${fmt(p.files.length)} mapped files.</p>`:''}${p.excluded?.length?`<details><summary>${p.excluded.length} excluded files</summary>${table(['Name','Reason'],p.excluded.slice(0,150).map(f=>[esc(f.source),esc(f.reason)]))}</details>`:''}`}
  <div class="btn-row">${p.file_count||p.needs_run?btn(p.needs_run?'Run trusted installer':u?'Apply update':'Install','commit',''):''}${btn('Discard preview','cancel','')}</div></div>`;
 }
-async function sourceChanged(){
- const src=val('install-source');
- const plan=state.plan;
- if(!plan||String(plan.source??'')===src)return;
- const token=plan.token;
- state.plan=null;
- if(state.update)state.update=null;
- state.linkKeyId=null;
- showInstallKeyError('');
- renderPlan();
- if(token){try{await api('install/discard',{token});}catch(e){}}
+/* Local install state is shared by single-file and queued installs. A queue item
+   stores only its path and result, never its form options or credentials. */
+const install={queue:[],index:0,source:'',generation:0,binding:null,previewing:false,committing:false,browsing:false,cancelRequested:false,notice:'',queueRender:'',discarding:Promise.resolve(),undiscarded:new Set(),seenTokens:new Set(),unverifiedSources:new Set()};
+function activeInstallItem(){return install.queue[install.index]||null;}
+function canRetryInstallItem(item){return item?.status==='failed'||item?.status==='expired';}
+function setInstallSource(source){install.source=source;$('install-source').value=source;}
+function clearInstallOptions(){
+ for(const id of ['install-password','install-target','install-wrapper'])$(id).value='';
+ setSelectValue($('install-encoding'),'');setSelectValue($('install-key-select'),'');state.linkKeyId=null;showInstallKeyError('');
 }
-async function preview(){
- if(!val('install-source'))throw Error('Choose a package or folder first.');
+function installOverrides(){return {asset_root:val('install-target'),strip_prefix:val('install-wrapper'),zip_encoding:selectValue($('install-encoding'))};}
+function installFormSignature(){
+ return JSON.stringify([val('install-source'),installOverrides(),state.update?.mod.id,state.update?.sha256,selectValue($('install-key-select'))]);
+}
+function discardInstallToken(token){
+ if(!token)return install.discarding;
+ install.undiscarded.add(token);
+ install.discarding=install.discarding.then(async()=>{
+   try{await api('install/discard',{token});install.undiscarded.delete(token);}catch{}
+ });
+ return install.discarding;
+}
+async function waitForInstallCleanup(){
+ await install.discarding;
+ for(const token of install.undiscarded)await discardInstallToken(token);
+ return install.undiscarded.size===0;
+}
+function invalidateInstallPreview(){
+ install.generation++;
+ const token=state.plan?.token;
+ state.plan=null;install.binding=null;state.linkKeyId=null;
+ if($('key-prompt-select'))closeModal();
+ void discardInstallToken(token);renderPlan();
+}
+function syncInstallControls(){
+ const item=activeInstallItem(),busy=install.committing||install.browsing;
+ $('install-source').readOnly=!!item||busy;
+ $('install-browse').disabled=!!item||busy;
+ $('install-analyze').disabled=busy||install.previewing||canRetryInstallItem(item);
+ for(const id of ['install-key-select','install-password','install-target','install-wrapper','install-encoding'])$(id).disabled=busy;
+ const labels={waiting:'Not yet attempted',ready:'Ready to preview',review:'Preview ready',failed:'Preview failed',expired:'Preview unavailable — not installed',skipped:'Skipped',cancelled:'Cancelled / not attempted',installed:'Installed',manual:'Installer completed',partial:'Partially installed',uncertain:'Check install result before trying again'};
+ $('install-queue').classList.toggle('hidden',!install.queue.length);
+ const queueRender=JSON.stringify([install.index,install.committing,install.queue]);
+ if(install.queueRender!==queueRender){
+   install.queueRender=queueRender;
+   const list=$('install-queue-list');list.replaceChildren();
+   for(const entry of install.queue){
+     const li=document.createElement('li'),result=document.createElement('span');
+     li.textContent=entry.source;
+     if(entry===item){li.setAttribute('aria-current','step');li.setAttribute('tabindex','-1');}
+     result.className='queue-item-result muted';result.textContent=` — ${entry===item&&install.committing?'Installing…':labels[entry.status]}`;
+     li.append(result);list.append(li);
+   }
+ }
+ $('install-queue-retry').disabled=!canRetryInstallItem(item)||busy||install.previewing;
+ $('install-queue-skip').disabled=!item||busy;
+ $('install-queue-cancel').disabled=!item||install.cancelRequested;
+ const message=install.notice||(item?`Package ${install.index+1} of ${install.queue.length}: ${labels[item.status]}.`:'');
+ if($('install-queue-status').textContent!==message)$('install-queue-status').textContent=message;
+}
+function focusInstallQueue(){
+ if(state.tab==='install')($('install-queue-list').querySelector('[aria-current="step"]')||$('install-queue-title')).focus();
+}
+function setQueuePackage(){
+ state.update=null;clearInstallOptions();
+ const item=activeInstallItem();if(item)item.status='ready';
+ $('install-progress').textContent='';
+ setInstallSource(item?.source||'');syncInstallControls();focusInstallQueue();
+}
+function recordQueueDecision(event){void api('diagnostics',{event}).catch(()=>{});}
+function cancelInstallQueue(){
+ if(!activeInstallItem()||install.cancelRequested)return;
+ recordQueueDecision('queue_cancel');install.cancelRequested=true;
+ if(install.committing){
+   for(const item of install.queue.slice(install.index+1))item.status='cancelled';
+   install.notice='Remaining packages cancelled. The confirmed install is still in progress; cancellation cannot undo it.';
+   syncInstallControls();focusInstallQueue();return;
+ }
+ invalidateInstallPreview();
+ for(const item of install.queue.slice(install.index))item.status='cancelled';
+ install.index=install.queue.length;install.notice='Queue cancelled. Completed installs were not rolled back.';
+ setQueuePackage();
+}
+function skipInstallItem(){
+ const item=activeInstallItem();if(!item||install.committing||install.browsing)return;
+ invalidateInstallPreview();item.status='skipped';install.index++;recordQueueDecision('queue_skip');
+ install.notice=activeInstallItem()?`Package ${install.index} skipped. Package ${install.index+1} of ${install.queue.length} is ready to preview.`:'Queue complete. Last package skipped.';
+ setQueuePackage();
+}
+function sourceChanged(){
+ if(activeInstallItem()||install.committing||install.browsing){$('install-source').value=install.source;return;}
+ const source=val('install-source');if(source===install.source)return;
+ install.source=source;
+ if(state.update?.boundSource&&state.update.boundSource!==source)state.update=null;
+ invalidateInstallPreview();clearInstallOptions();
+ $('install-result').classList.add('hidden');$('install-progress').textContent='';
+}
+async function browseInstallPackages(){
+ if(activeInstallItem()||install.committing||install.browsing)return;
+ const generation=install.generation;
+ install.browsing=true;syncInstallControls();
+ try{
+   const d=await api('browse',{kind:'files'});
+   if(generation!==install.generation||state.tab!=='install')return;
+   const paths=Array.isArray(d.paths)?[...new Set(d.paths.filter(p=>typeof p==='string'&&p.trim()))]:[];
+   if(!paths.length)return;
+   invalidateInstallPreview();clearInstallOptions();$('install-result').classList.add('hidden');$('install-progress').textContent='';
+   install.queue=[];install.index=0;install.cancelRequested=false;install.notice='';
+   if(paths.length===1){
+     if(state.update?.boundSource&&state.update.boundSource!==paths[0])state.update=null;
+     setInstallSource(paths[0]);renderPlan();
+   }else{
+     install.queue=paths.map(source=>({source,status:'waiting'}));setQueuePackage();renderPlan();
+   }
+ }finally{install.browsing=false;syncInstallControls();}
+}
+function installOptionsChanged(){
+ showInstallKeyError('');
+ if((state.plan||install.previewing)&&!install.committing){
+   invalidateInstallPreview();
+   const item=activeInstallItem();if(item){item.status='ready';install.notice='Package options changed. Build a fresh preview before installing.';}
+   $('install-progress').textContent='Package options changed. Build a fresh preview before installing.';
+   syncInstallControls();
+ }
+}
+async function preview(retry=false){
+ const item=activeInstallItem();
+ if(install.previewing||install.committing||install.browsing||(canRetryInstallItem(item)&&!retry))return;
+ const source=item?.source||val('install-source');
+ if(!source)throw Error('Choose a package or folder first.');
+ if(install.unverifiedSources.has(source))throw Error('The previous install may have changed files. Check Installed mods and the game before reloading this page to try again.');
  const stored=selectValue($('install-key-select')),typed=val('install-password');
  if(stored&&typed){
    const msg='Choose a stored license key or type a one-off key/password, not both.';
    showInstallKeyError(msg);$('install-password').focus();throw Error(msg);
  }
- showInstallKeyError('');
- const source=val('install-source');
- if(state.plan){
-   if(String(state.plan.source??'')!==source)state.update=null;
-   try{await api('install/discard',{token:state.plan.token});}catch(e){}
- }
- state.plan=null;state.linkKeyId=null;renderPlan();
- $('install-progress').textContent='Reading the package and building a preview…';
- const base={source,expected_sha256:state.update?.sha256||'',overrides:{asset_root:val('install-target'),strip_prefix:val('install-wrapper'),zip_encoding:val('install-encoding')},update_mod_id:state.update?.mod.id};
+ if(state.update?.boundSource&&state.update.boundSource!==source)state.update=null;
+ if(state.update)state.update.boundSource=source;
+ install.source=source;invalidateInstallPreview();showInstallKeyError('');
+ const generation=install.generation, current=()=>generation===install.generation&&item===activeInstallItem()&&source===(activeInstallItem()?.source||val('install-source'));
+ const base={source,expected_sha256:state.update?.sha256||'',overrides:installOverrides(),update_mod_id:state.update?.mod.id};
+ let signature=installFormSignature();
  let keyId=stored?Number(stored.slice(2)):null;
- const request=(choice)=>{
-   if(choice&&choice.key_id!=null)return api('install/preview',{...base,key_id:choice.key_id});
-   if(choice&&choice.password!=null)return api('install/preview',{...base,password:choice.password});
-   if(keyId!=null)return api('install/preview',{...base,key_id:keyId});
-   return api('install/preview',{...base,password:val('install-password')});
- };
- try {
+ install.previewing=true;install.notice='';if(item)item.status='ready';syncInstallControls();
+ $('install-progress').textContent='Reading the package and building a preview…';
+ // A typed password is single-use; the request closure is scoped to this attempt.
+ $('install-password').value='';
+ const request=choice=>api('install/preview',{...base,...(choice||(keyId!=null?{key_id:keyId}:{password:typed}))});
+ try{
+   if(!await waitForInstallCleanup())throw Error('Could not discard the previous preview. Retry cleanup before creating a fresh preview.');
+   if(!current())return;
    let d;
-   try {d=await request();} catch(e) {
-     if(/key|password|encrypt/i.test(e.message)&&!typed){
+   try{d=await request();}catch(e){
+     if(!current())return;
+     if(/key|password|encrypt/i.test(e.message)&&!typed&&state.tab==='install'&&$('modal').classList.contains('hidden')){
        const k=await askKey(e.message);
-       if(!k)throw e;
-       if(k.key_id!=null){keyId=k.key_id;setSelectValue($('install-key-select'),`k:${k.key_id}`);}
-       else {keyId=null;setSelectValue($('install-key-select'),'');}
+       if(!current())return;
+       if(!k)throw Error('Key entry cancelled. No files were installed.');
+       keyId=k.key_id??null;
+       setSelectValue($('install-key-select'),keyId!=null?`k:${keyId}`:'');
+       signature=installFormSignature();
        d=await request(k);
-     } else throw e;
+     }else throw e;
    }
-   $('install-password').value='';state.plan=d.plan;state.keys=(await api('keys')).keys;state.linkKeyId=keyId;renderInstallKeys();
-   $('install-result').classList.add('hidden');renderPlan();
- } finally {$('install-progress').textContent='';}
+   const token=typeof d.plan?.token==='string'?d.plan.token:'';
+   const duplicate=install.seenTokens.has(token);if(token)install.seenTokens.add(token);
+   if(!current()){await discardInstallToken(token);return;}
+   if(signature!==installFormSignature()||val('install-password')){
+     await discardInstallToken(token);
+     throw Error('Package options changed. Create a fresh preview before installing.');
+   }
+   if(duplicate){await discardInstallToken(token);throw Error('The manager returned a previously used preview. Retry to create a fresh one.');}
+   if(!token)throw Error('The manager did not return a valid preview.');
+   state.plan=d.plan;state.linkKeyId=keyId;
+   install.binding={generation,signature};
+   if(item)item.status='review';
+   $('install-result').classList.add('hidden');$('install-progress').textContent='Preview ready. Review the plan before installing.';renderPlan();
+   if(state.tab==='install')$('install-preview-title').focus();
+ }catch(e){
+   if(!current())return;
+   if(item)item.status='failed';
+   $('install-progress').textContent=`Preview failed. ${e.message}`;
+   if(!item)toast(e.message,'err');
+ }finally{
+   install.previewing=false;
+   if(!current()&&$('install-progress').textContent.startsWith('Reading'))$('install-progress').textContent='';
+   syncInstallControls();
+   if(current()&&item?.status==='failed'&&state.tab==='install')$('install-queue-retry').focus();
+ }
 }
-
+function renderInstallResult(r){
+ $('install-result').classList.remove('hidden');$('install-result').innerHTML=`<div class="card"><h2>${esc(r.name)}: ${esc(r.status)}</h2><p>${r.copied} copied / captured · ${r.skipped} skipped · ${r.failed.length} failures</p>${(r.warnings||[]).map(w=>banner(w)).join('')}<pre class="readme-box">${esc(r.log)}</pre></div>`;
+}
 async function installAction(a){
- if(a==='cancel'){if(state.plan){try{await api('install/discard',{token:state.plan.token});}catch(e){}}state.update=null;state.plan=null;state.linkKeyId=null;showInstallKeyError('');$('install-password').value='';renderPlan();return;}
- const p=state.plan,u=state.update;if(!p)return;
+ if(install.committing||install.browsing)return;
+ const item=activeInstallItem();
+ if(a==='cancel'){
+   invalidateInstallPreview();state.update=null;clearInstallOptions();renderPlan();
+   $('install-progress').textContent='This preview was discarded. No files were installed from it.';
+   if(item){item.status='ready';install.notice='';syncInstallControls();focusInstallQueue();}
+   else $('install-analyze').focus();
+   return;
+ }
+ const p=state.plan,u=state.update,binding=install.binding;
+ if(a!=='commit'||!p||!binding||install.previewing)return;
+ if(binding.generation!==install.generation||binding.signature!==installFormSignature()||val('install-password')){
+   installOptionsChanged();return;
+ }
  if(p.needs_run&&!confirm('Launch this vendor program on this computer? Only proceed if you trust the file.'))return;
- const d=await api('install/commit',{token:p.token,name:val('p-name'),provider:val('p-provider'),product:val('p-product'),version:val('p-version'),category:val('p-category'),notes:val('p-notes'),license_required:$('p-license').checked,key_id:Number(selectValue($('p-key')))||null,overwrite:!!$('p-overwrite')?.checked,run_confirmed:p.needs_run,update_mod_id:u?.mod.id});
- const r=d.result;state.plan=null;state.update=null;state.linkKeyId=null;$('install-password').value='';setSelectValue($('install-key-select'),'');renderPlan();
- $('install-result').classList.remove('hidden');$('install-result').innerHTML=`<div class="card"><h2>${esc(r.name)}: ${esc(r.status)}</h2><p>${r.copied} copied / captured · ${r.skipped} skipped · ${r.failed.length} failures</p>${(r.warnings||[]).map(w=>banner(w)).join('')}<pre class="readme-box">${esc(r.log)}</pre></div>`;await refresh();
+ const body={token:p.token,name:val('p-name'),provider:val('p-provider'),product:val('p-product'),version:val('p-version'),category:val('p-category'),notes:val('p-notes'),license_required:$('p-license').checked,key_id:Number(selectValue($('p-key')))||null,overwrite:!!$('p-overwrite')?.checked,run_confirmed:p.needs_run,update_mod_id:u?.mod.id};
+ // Consume the browser's confirmation synchronously, before the network call.
+ const source=install.source;
+ install.committing=true;install.binding=null;state.plan=null;state.update=null;clearInstallOptions();renderPlan();syncInstallControls();
+ $('install-result').classList.add('hidden');$('install-result').replaceChildren();
+ $('install-progress').textContent='Installing the confirmed package…';
+ if(state.tab==='install')$('install-progress').focus();
+ let outcome='uncertain',message='';
+ try{
+   const {result:r}=await api('install/commit',body);
+   if(!r||!Array.isArray(r.failed))throw Error();
+   renderInstallResult(r);
+   if(r.status==='installed'||r.status==='manual') {outcome=r.status;message=r.status==='installed'?'Package installed.':'Vendor installer completed. Review the result.';}
+   else if(r.status==='partial'){outcome='partial';message='Package only partially installed. Review the result and check Installed mods before trying again.';}
+   else{outcome='failed';message='Install did not complete. Review the result and check Installed mods before trying again.';}
+ }catch(e){
+   if(e instanceof ApiResponseError&&e.status===404&&e.code==='install_plan_unavailable'){
+     outcome='expired';message=item?'The preview expired or is unavailable. No files were installed. Retry preview or skip this package.':'The preview expired or is unavailable. No files were installed. Analyse the package again.';
+     if(!item&&u){state.update=u;renderPlan();}
+   }else{
+     message='Install outcome could not be confirmed. Check Installed mods and the game before trying again. No automatic retry was sent.';
+     void discardInstallToken(p.token);
+   }
+   if(!item||outcome!=='expired'){
+     $('install-result').classList.remove('hidden');$('install-result').innerHTML=banner(message,'bad');
+   }
+ }
+ if(outcome==='uncertain'||outcome==='partial'||outcome==='failed')install.unverifiedSources.add(source);
+ install.committing=false;
+ $('install-progress').textContent=message;
+ if(item){
+   item.status=outcome==='failed'?'uncertain':outcome;
+   if(outcome==='expired'&&!install.cancelRequested){
+     install.notice=message;syncInstallControls();
+     if(state.tab==='install')$('install-queue-retry').focus();
+     return;
+   }
+   install.index++;
+   if(install.cancelRequested){install.index=install.queue.length;install.notice=`${message} Remaining packages cancelled; completed installs were not rolled back.`;}
+   else if(outcome==='uncertain'||outcome==='partial'||outcome==='failed'){
+     for(const remaining of install.queue.slice(install.index))remaining.status='cancelled';
+     install.index=install.queue.length;install.notice=`${message} Queue stopped; remaining packages were not attempted.`;
+   }else install.notice=activeInstallItem()?`${message} Package ${install.index+1} of ${install.queue.length} is ready to preview.`:`${message} Queue complete.`;
+   setQueuePackage();
+ }else{syncInstallControls();if(state.tab==='install')$('install-analyze').focus();}
+ await refresh();
 }
 function rootWarning(){const rs=state.cfg?.root_status||{};return rs.valid?'':banner(rs.message||'RailWorks folder is not valid. Set it in Settings.','warn');}
 function renderRoutes(){rows('routes-body','routes-empty',search(state.routes,'routes-search',['name','route_id']),r=>`<tr class="clickable${state.selectedRoute===r.route_id?' selected':''}" data-act="route" data-id="${esc(r.route_id)}" tabindex="0" role="button"><td><div class="route-cell">${esc(r.name)}</div><div class="cell-sub mono">${esc(r.route_id)}</div></td><td>${fmt(r.scans.length)}</td><td>${fmt(r.asset_count)}</td><td>${fmt(r.missing_count)}</td><td>${r.missing_count?pill('Missing','bad'):pill('No missing found','ok')}</td></tr>`);}
@@ -928,13 +1375,28 @@ document.addEventListener('keydown',e=>{
   }
 });
 click('mods-refresh',loadMods);$('mods-search').addEventListener('input',renderMods);$('mods-show-removed').addEventListener('change',run(null,loadMods));action('mods-body',modAction);
-click('install-browse',()=>browse('install-source'));$('install-source').addEventListener('input',()=>{void run(null,sourceChanged)();});click('install-analyze',preview);action('install-plan',installAction);
-$('install-key-select').addEventListener('change',()=>showInstallKeyError(''));$('install-password').addEventListener('input',()=>showInstallKeyError(''));
-click('hub-save',saveHub);click('hub-test',testHubConnection);click('hub-forget',forgetHubToken);click('hub-mods-refresh',loadHubMods);
+$('install-browse').addEventListener('click',run(null,browseInstallPackages));
+$('install-source').addEventListener('input',sourceChanged);
+$('install-analyze').addEventListener('click',run(null,()=>preview()));action('install-plan',installAction);
+$('install-queue-retry').addEventListener('click',run(null,()=>{if(canRetryInstallItem(activeInstallItem()))return preview(true);}));
+$('install-queue-skip').addEventListener('click',skipInstallItem);$('install-queue-cancel').addEventListener('click',cancelInstallQueue);
+for(const id of ['install-password','install-target','install-wrapper'])$(id).addEventListener('input',installOptionsChanged);
+for(const id of ['install-key-select','install-encoding'])$(id).addEventListener('change',installOptionsChanged);
+$('diagnostics-refresh').addEventListener('click',run(null,loadDiagnostics));$('diagnostics-download').addEventListener('click',run(null,downloadDiagnostics));
+syncInstallControls();
+$('hub-save').addEventListener('click',run(null,saveHub));
+click('hub-test',testHubConnection);
+$('hub-forget').addEventListener('click',run(null,()=>{if(!$('hub-forget').disabled)return forgetHubToken();}));
+click('hub-mods-refresh',loadHubMods);
+click('hub-mode-browse',()=>changeHubMode('browse'));click('hub-mode-publish',()=>changeHubMode('publish'));
+click('hub-tracked-go-mods',async()=>{await tab('mods');if(state.tab==='mods')$('mods-search').focus();});
+click('hub-tracked-cancel',()=>{if(['loading','ready','error'].includes(tracked.phase))clearTrackedReview('Review cancelled. Nothing was uploaded.',true);});
+$('hub-tracked-retry').addEventListener('click',run(null,()=>reviewTrackedMod(tracked.modId)));
+$('hub-tracked-upload').addEventListener('click',run(null,uploadTrackedMod));
 $('hub-mods-search').addEventListener('input',renderHubMods);
 action('hub-mods-body',hubAction);action('hub-mod-detail',hubAction);action('hub-plan',hubAction);
 $('hub-upload-localised').addEventListener('input',()=>{clearTimeout(hubParseTimer);hubParseTimer=setTimeout(()=>void run(null,parseHubLocalised)(),250);});
-click('hub-upload-btn',uploadHubPackage);
+$('hub-upload-btn').addEventListener('click',run(null,uploadHubPackage));
 click('routes-refresh',loadRoutes);click('scan-start',startScan);click('scan-select-all',()=>scanCheck(true));click('scan-select-none',()=>scanCheck(false));$('routes-search').addEventListener('input',renderRoutes);action('routes-body',(_,id)=>openRoute(id));$('routes-body').addEventListener('keydown',e=>{if((e.key==='Enter'||e.key===' ')&&e.target.closest('tr[data-act]')){e.preventDefault();e.target.closest('tr[data-act]').click();}});
 click('missing-refresh',loadMissing);$('missing-search').addEventListener('input',renderMissing);$('missing-scenario-filter').addEventListener('change',()=>{state.missingScenarioFilter=val('missing-scenario-filter');renderMissing();});action('missing-scenario-body',(_,id)=>{state.missingScenarioFilter=id;$('missing-scenario-filter').value=id;renderMissing();});action('missing-body',async(_,id)=>{const d=await api('library/provide',{asset_path:id});modal('Library matches',(d.warnings?.length?`<div class="banner banner-warn">${d.warnings.map(esc).join('<br>')}</div>`:'')+(d.providers.length?table(['Source','Archive member'],d.providers.map(p=>[esc(p.path),esc(p.entry||'—')])):empty('No matching file found in the configured library.')));});
 click('keys-import-browse',()=>browse('keys-import-path'));click('keys-import-btn',async()=>{const d=await api('keys/import',{path:val('keys-import-path')});toast(`${d.imported} entries read.`);await loadKeys();});click('key-add-btn',async()=>{await api('keys',{label:val('key-label'),value:val('key-value')});$('key-value').value='';await loadKeys();});action('keys-body',async(a,id)=>{if(a==='copy')return copyKey(id);if(confirm('Remove this key from the local manager database?')){await api(`keys/${id}`,undefined,'DELETE');await loadKeys();}});
@@ -944,6 +1406,7 @@ click('settings-remove-data',()=>openFreshReset($('settings-remove-data')));
 $('registry-register').addEventListener('click',()=>{void registerRegistry().catch(e=>toast(e.message,'err'));});
 $('registry-refresh').addEventListener('click',()=>{void loadRegistry();});
 action('modal-body',async(a,id)=>{
+ if(a==='publish-tracked'&&state.tab==='mods')return reviewTrackedMod(id,{fromDetails:true});
  if(a==='notes'){await api(`mods/${id}/notes`,{notes:val('mod-notes')});toast('Notes saved.');}
  if(a==='key'){await api(`mods/${id}/key`,{key_id:Number(val('mod-key'))||null});await detail(id);}
  if(a==='copy-linked')return copyKey(id);

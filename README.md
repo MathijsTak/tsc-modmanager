@@ -29,10 +29,13 @@ the only thing that installs into RailWorks.
    use **Details**, **Verify**, or **Uninstall**.
 
 The app accepts folders and ZIP-compatible **`.zip`, `.rwp`, `.rpk`, and
-`.rdp`** packages. For `.7z`, `.rar`, non-ZIP variants and other containers,
-follow the vendor's unpacking instructions outside the manager, then point it
-at the extracted folder. For a native RWP that cannot be previewed, use
-RailWorks Utilities as directed by the vendor. If a 7-Zip path is configured,
+`.rdp`** packages. Starting with **0.7.0**, local `.rar` preview requires a
+full 7-Zip CLI (`7z` or `7zz`); standalone `7za` is not sufficient and split
+(multi-volume) RARs are unsupported. For split RARs, `.7z`, non-ZIP variants
+and other unsupported containers, follow the vendor's unpacking instructions
+outside the manager, then point it at the extracted folder. For a native RWP
+that cannot be previewed, use RailWorks Utilities as directed by the vendor.
+If a 7-Zip path is configured,
 EXE installers are first inspected with 7-Zip (and a vendor key/password prompt
 appears when the package is protected); without 7-Zip they launch in
 run-and-capture mode. For an unknown `.rdp` variant, confirm the extension or
@@ -176,11 +179,12 @@ needed.
   On Windows Command Prompt, set `NODE_PATH` as above and run
   `node tests\gui-smoke-hub.cjs`. This is a DOM/API smoke test, not a browser
   render check.
-- Docker checks: `docker compose config` and
-  `docker build -f hub/Dockerfile -t tscmod-hub:0.6.0 .`. These require a
-  working Docker daemon and were **not run here** (Docker is not installed in
-  this environment). Also start the image against a disposable `/data`
-  volume and upload/download a synthetic ZIP. If Docker is unavailable,
+- Docker checks: `docker compose config --quiet` validates the pull-only
+  configuration (with a private `.env`); `docker build -f hub/Dockerfile -t
+  tscmod-hub:local-test .` is a separate source-build check.
+  These were **not run for this runbook**. With a working Docker daemon,
+  also start the image against a disposable `/data` volume and
+  upload/download a synthetic ZIP. If Docker is unavailable,
   record the exact command as unverified; never claim a successful build.
 
 ## Library, routes, updates and keys
@@ -221,92 +225,62 @@ needed.
   cannot auto-fill a vendor GUI installer's serial field, so paste that key
   manually. Keys in the local database are plaintext; keep it out of
   shared/synced folders and avoid exposing the clipboard or key files.
+- **Diagnostics (0.7.0):** Open **Activity → Diagnostics → Download
+  diagnostic log** to save a local copy of recent diagnostic events. It runs
+  only when clicked and does not upload to the Hub or send telemetry.
 
 ## Central mod hub (Docker on TrueNAS/HexOS)
 
-Version 0.6.0 adds an optional central hub: a separate Python service with
-its **own** SQLite database and package directory. The hub never opens,
+The optional central hub is a separate Python service with its **own**
+SQLite database and package directory. The hub never opens,
 migrates or changes the manager database, and the manager never opens the hub
 database. The hub only lists packages and previews dependency plans in its
 browser UI; uploads and installs go through the local manager.
 
-### Deploy with Docker Compose
+### Install a pull-only Custom App
 
-The image runs as a non-root user (uid/gid 568 by default), listens on
-container port 8080, and keeps all state under `/data`.
+Use the [TrueNAS/HexOS runbook and paste-ready YAML](hub/README.md#deploy-on-truenashexos).
+It targets `ghcr.io/mathijstak/tscmod-hub:0.7.0`, which is **not available
+before the matching 0.7.0 release is published**. After release, go to
+**Apps → Discover Apps → ⋮ → Install via YAML** in TrueNAS (labels vary by
+version). HexOS users can use the underlying TrueNAS UI: the Hub appears as
+an installed Custom App, not in the curated HexOS app catalog.
 
-1. On TrueNAS/HexOS, create a **local dataset** for the hub, for example
-   `/mnt/tank/apps/tscmod-hub`. Do not use an SMB or NFS share: SQLite WAL
-   locking is unreliable on network filesystems. Apps datasets normally use
-   uid/gid `568:568`; keep that ownership or set `PUID`/`PGID` to the owner
-   you use.
-2. Put this repository (or the release archive) on the NAS and change into
-   it. `docker-compose.yml` builds from the repository root with
-   `hub/Dockerfile`.
-3. Create the environment file and generate a token:
+1. Create a **dedicated local ZFS dataset**, not an SMB or NFS mount. The
+   runbook uses the fictional `tank/apps/tscmod-hub` dataset. Replace the
+   **entire** `source` path `/mnt/tank/apps/tscmod-hub` with your actual,
+   case-sensitive mountpoint. Keep `target: /data` and the long bind option
+   `create_host_path: false` so a typo won't create a different directory.
+2. Use non-root UID:GID `568:568`. For a new dedicated POSIX dataset, use
+   matching ownership with owner-only access (`0700`); for an ACL-managed
+   dataset, grant only the needed read/write/traverse to that identity and
+   traverse-only on parents where necessary. Do not apply recursive
+   permission changes or grant world write access.
+3. Generate a local secret with `openssl rand -hex 32` and replace the
+   `TSCMM_HUB_TOKEN` placeholder in the local YAML editor. Keep the token
+   and completed YAML out of logs, Git, screenshots and support bundles.
+   The example publishes **host `8088` → container `8080`**; pick a free
+   host port if needed, leaving container port `8080` unchanged. Use plain
+   HTTP only on a trusted LAN or VPN.
+4. Check the app is **healthy** and the local logs show it listening. On
+   the published host port, `/healthz` should give `200` and `{"ok": true}`;
+   `/api/health` without a token should give `401`. The root URL serves the
+   public sign-in page. Enter the token there to verify the mod list loads.
 
-   ```sh
-   cp hub/.env.example .env
-   openssl rand -hex 32
-   ```
-
-   Paste the output as `TSCMM_HUB_TOKEN` in `.env`. The token must be at least
-   16 characters and contain no spaces or control characters. Treat it as a
-   password; never commit `.env`.
-4. Set `TSCMM_HUB_DATA` to the dataset mount point, for example
-   `TSCMM_HUB_DATA=/mnt/tank/apps/tscmod-hub`, and make it writable by the
-   runtime user:
-
-   ```sh
-   sudo chown -R 568:568 /mnt/tank/apps/tscmod-hub
-   ```
-
-   Adjust the ids if you changed `PUID`/`PGID`. The hub refuses to start when
-   the data directory is not writable (the error is plain and does not print
-   the token).
-5. Start it and check health:
-
-   ```sh
-   docker compose up -d --build
-   docker compose ps
-   docker compose logs -f hub
-   curl http://127.0.0.1:8088/healthz
-   ```
-
-   Open `http://<nas-address>:8088/`. The host port comes from
-   `TSCMM_HUB_PORT` (default 8088); the container itself always listens on
-   8080. `/healthz` returns only `{"ok": true}`.
-
-Compose settings:
-
-| Variable | Default | Meaning |
-|---|---|---|
-| `TSCMM_HUB_TOKEN` | required | Bearer token for every `/api/*` request |
-| `TSCMM_HUB_PORT` | `8088` | Host port published to the container's 8080 |
-| `TSCMM_HUB_DATA` | `./hub-data` | Host directory mounted at `/data` |
-| `TSCMM_HUB_MAX_UPLOAD_MB` | `2048` | Accepted package size cap |
-| `PUID` / `PGID` | `568` / `568` | Runtime uid/gid for container files |
-
-Inside the container Compose sets `TSCMM_HUB_DATA_DIR=/data`,
-`TSCMM_HUB_HOST=0.0.0.0` and `TSCMM_HUB_PORT=8080`; only the host port is
-configurable through the compose variable above.
+Alternatively, use the [same YAML with Docker Compose](hub/README.md#docker-compose-alternative-pull-only),
+without cloning the repository or building an image. If you already have
+the repository, its `docker-compose.yml` also pulls the pinned release image;
+see the runbook for its `.env` settings.
 
 ### Data, backup and restore
 
 The data directory contains `hub.db` (SQLite, WAL mode) and
 `packages/<sha-prefix>/<sha>.<ext>`. Both live on the mounted dataset, so they
-survive image rebuilds.
+survive container restarts or replacement as long as you keep the dataset
+and mount it at `/data`.
 
-For a consistent backup, stop the hub first so WAL is checkpointed and no
-upload is in flight:
-
-```sh
-cd /path/to/tsc-modmanager
-docker compose stop hub
-tar czf /path/to/backup/tscmod-hub-$(date +%F).tar.gz \
-  -C /mnt/tank/apps tscmod-hub
-docker compose start hub
-```
+For a consistent backup, stop the app before backing up the whole dataset,
+then start it again. See the [Hub data layout and backup notes](hub/README.md#data-layout-backup-and-restore).
 
 Include `hub.db`, any `hub.db-wal`/`hub.db-shm` files and the whole
 `packages/` tree. Do not copy a live database file on its own. To restore,
@@ -378,14 +352,21 @@ name/version; the detail record keeps the parsed fields and raw text.
 
 ### Client Hub tab: connect, upload, plan, install
 
-1. Start the local manager, open **Hub**, enter the hub URL (for example
+Starting with **0.7.0**, the local manager's **Hub → Browse / Install** view
+lists packages, previews dependency plans and installs them. **Publish**
+is the separate upload view: choose a local package file, or start from a
+tracked installed mod as described below. Optional metadata, localisation
+and dependency fields are collapsed by default. The NAS web page remains
+read-only; use the local manager to upload or install.
+
+1. In the local manager, open **Hub → Connection settings**, enter the URL (for example
    `http://truenas.local:8088`) and the token, then **Save**. **Test
    connection** reports the hub version. The token is stored in the local
    manager database; leave the field blank on later saves to keep it, or use
    **Forget token** to clear it. The page only shows whether a token is
    stored, never its value.
-2. **Upload a local package**: choose a local file (not a link) with an
-   allowed extension, optionally set name/version/provider/product/category,
+2. In **Publish → Upload a local package**, select a local file (not a link)
+   with an allowed extension. Optionally set name/version/provider/product/category,
    choose dependency mods from the current remote list, and paste a
    localisation fragment. The fragment is parsed as you type; its name and
    version are shown before upload. A non-empty parsed name or version from
@@ -399,8 +380,9 @@ name/version; the detail record keeps the parsed fields and raw text.
    its plan reports the dependency as missing and it is not installable until
    that package (and its own dependencies) is uploaded. Cycles are reported by
    slug.
-4. Select a remote mod and press **Preview dependency plan**. The plan is
-   ordered dependencies first, selected mod last, deduplicated, with size and
+4. In **Browse / Install**, select a remote mod and press **Preview dependency
+   plan**. The plan lists dependencies first and the selected mod last,
+   without duplicates, with size and
    an "already installed" mark when a local mod has the same source SHA-256.
 5. **Install with dependencies** checks the plan, downloads every planned
    package to a private temp directory, verifies each size and SHA-256, then
@@ -410,6 +392,24 @@ name/version; the detail record keeps the parsed fields and raw text.
    results stay visible. One hub install runs at a time (`409` while another
    is in flight). The temp directory is removed afterwards. There is no cloud
    sync and no automatic upload of local mods.
+
+### Publish a tracked installed mod (0.7.0)
+
+1. In the local manager, open **Installed mods → Details → Upload to Hub**
+   for a tracked mod. This opens a review; it sends no files.
+2. Check the selected mod, the current Hub destination and the tracked file
+   list, count and total size. Other users with access to that Hub may be
+   able to download the package. Confirm you have permission to redistribute
+   the files, then separately choose **Upload to Hub** to send them. Choose
+   **Cancel review** to send nothing. If the destination changes or the
+   review goes stale, choose **Review again**.
+3. The manager makes a temporary ZIP from only the mod's active tracked
+   files. It does not scan folders, include untracked files or reuse the
+   original archive or vendor EXE. It refuses the whole upload before
+   sending anything if the manifest is incomplete, a tracked file is
+   missing or no longer matches its recorded size and checksum, or a path
+   is unsafe (including symlinks and junctions). This prevents publishing
+   an incomplete or different package; the local install is unchanged.
 
 ### Localisation parsing
 
@@ -487,9 +487,9 @@ cannot be installed from that tab yet; the install reports the failure.
 
 ### Hub deployment status here
 
-Docker is not installed in this environment, so the image build, Compose
-startup, volume permissions, health check and reboot persistence were **not
-verified here**. A live TrueNAS/HexOS deployment, a reverse proxy/TLS setup, a
+This runbook has **not** been live-tested on TrueNAS/HexOS. Image pull,
+container startup, volume permissions, health and reboot persistence on a
+NAS remain unverified. A reverse proxy/TLS setup, a
 real browser upload of a large package, a real encrypted package with a
 stored key, and a real dependency chain are also unverified. Use a disposable
 dataset, synthetic packages and dummy keys for the first check, and record the
@@ -536,13 +536,12 @@ Use a fresh local data directory and a disposable RailWorks tree with `Assets/`
 and `Content/`. Use synthetic packages and dummy keys only. Keep the app and
 its database local even when testing an SMB/NAS path.
 
-- [ ] On TrueNAS/HexOS, create a local dataset (not SMB/NFS), set
-  `TSCMM_HUB_DATA` to it, generate `TSCMM_HUB_TOKEN` with
-  `openssl rand -hex 32`, and run `docker compose up -d --build`. Confirm the
-  container runs as the expected `PUID`/`PGID`, `/healthz` returns
-  `{"ok": true}`, the data directory contains `hub.db` and `packages/`, and
-  the data survives a container restart and a host reboot. Stop the container,
-  back up the dataset, restore it and confirm the mod list is unchanged.
+- [ ] After the matching image is released, follow the [pull-only NAS
+  runbook](hub/README.md#deploy-on-truenashexos) with a disposable dataset.
+  Confirm the container runs as UID:GID `568:568` and is healthy, `/healthz`
+  returns `200` and `{"ok": true}`, and unauthenticated `/api/health` returns
+  `401`. Verify `hub.db` and `packages/` are on the dataset and survive a
+  container restart and host reboot. Test backup and restore separately.
 - [ ] From a Windows manager, save the hub URL/token, test the connection and
   upload a synthetic dependency package and a synthetic route package with
   the dependency selected. Confirm the remote list shows the parsed names and

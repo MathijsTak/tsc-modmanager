@@ -13,15 +13,27 @@ import threading
 import traceback
 import urllib.parse
 import uuid
+from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 from . import config, fresh, hub as hub_mod, keys as keys_mod, library, native_scanner, registry, scanner, updates
+from .containers import ArchivePreviewError, ArchiveReason
+from .diagnostics import Diagnostics, Event, Outcome, Reason, encode_payload
 from .installer import analyze, commit, discard_plan, sha256_file, uninstall, verify_mod
 from .store import Store
 
-APP_VERSION = "0.6.0"
+APP_VERSION = "0.7.0"
 WEB_DIR = Path(__file__).resolve().parent.parent / "web"
+BROWSE_MAX_FILES = 100
+BROWSE_MAX_PATH_LENGTH = 32768
+BROWSE_MAX_RESPONSE_BYTES = 1024 * 1024
+DIAGNOSTICS_REQUEST_MAX_BYTES = 4096
+TRACKED_REQUEST_MAX_BYTES = 4096
+MAX_INSTALL_PREVIEWS = 100
+MAX_TRACKED_REVIEWS = 32
+TRACKED_REVIEW_TTL_SECONDS = 300
+TRACKED_MOD_FIELDS = ("name", "version", "provider", "product", "category")
 HUB_MAX_UPLOAD_BYTES = 2048 * 1024 * 1024
 LOCALISATION_MAX_BYTES = 64 * 1024
 INSTALL_OVERRIDE_KEYS = {
@@ -52,6 +64,10 @@ class ApiError(Exception):
         self.result = result
 
 
+class _InstallPlanUnavailable(Exception):
+    """The local preview token was absent before dispatching an install."""
+
+
 class InstallStop(Exception):
     """An install run stopped early; the request itself completed with a report."""
 
@@ -59,6 +75,21 @@ class InstallStop(Exception):
         super().__init__(message)
         self.message = str(message)
         self.result = result
+
+
+@dataclass(frozen=True)
+class _InstallPreview:
+    update_mod_id: int | None
+
+
+@dataclass(frozen=True)
+class _TrackedReview:
+    mod_id: int
+    hub_url: str
+    auth_digest: bytes
+    fingerprint: str
+    metadata: tuple[str, ...]
+    expires_at: float
 
 
 def _summary(store, overview: dict | None = None) -> dict:
@@ -159,32 +190,51 @@ def _export(store, include_keys: bool) -> dict:
     return payload
 
 
-def _browse_dialog(kind: str) -> str:
+def _browse_dialog(kind: str) -> str | list[str]:
     try:
         import tkinter
         from tkinter import filedialog
-    except Exception as exc:  # tkinter not installed (headless host)
-        raise ApiError(f"Native file dialog is unavailable on this host ({exc}). Type the path instead.", 501)
+    except Exception:  # tkinter not installed or not usable (headless host)
+        raise ApiError("Native file dialog is unavailable on this host. Type the path instead.", 501) from None
+    root = None
     try:
         root = tkinter.Tk()
         root.withdraw()
         root.attributes("-topmost", True)
         if kind == "dir":
-            path = filedialog.askdirectory(title="Select folder", mustexist=True)
-        else:
-            path = filedialog.askopenfilename(
-                title="Select mod package",
-                filetypes=[
-                    ("TSC packages", "*.zip *.rwp *.rdp *.rpk *.exe *.7z *.rar"),
-                    ("JSON manifest", "*.json"),
-                    ("Text key files", "*.txt *.ini *.cfg *.keys"),
-                    ("All files", "*.*"),
-                ],
-            )
-        root.destroy()
-        return path or ""
-    except Exception as exc:
-        raise ApiError(f"Could not open the file dialog: {exc}", 500)
+            return filedialog.askdirectory(parent=root, title="Select folder", mustexist=True) or ""
+        filters = [
+            ("TSC packages", "*.zip *.rwp *.rdp *.rpk *.exe *.7z *.rar"),
+            ("JSON manifest", "*.json"),
+            ("Text key files", "*.txt *.ini *.cfg *.keys"),
+            ("All files", "*.*"),
+        ]
+        if kind != "files":
+            return filedialog.askopenfilename(parent=root, title="Select mod package", filetypes=filters) or ""
+        selection = filedialog.askopenfilenames(parent=root, title="Select mod packages", filetypes=filters)
+        if not selection:
+            return []
+        if isinstance(selection, str):
+            selection = root.tk.splitlist(selection)
+        if len(selection) > BROWSE_MAX_FILES:
+            raise ApiError(f"Choose at most {BROWSE_MAX_FILES} packages at a time.", 413)
+        if any(not isinstance(path, str) or not path or len(path) > BROWSE_MAX_PATH_LENGTH for path in selection):
+            raise ApiError("The file dialog returned an invalid or excessively long path.")
+        paths = list(selection)
+        if len(encode_payload({"ok": True, "paths": paths})) > BROWSE_MAX_RESPONSE_BYTES:
+            raise ApiError("The selected paths are too large. Choose fewer packages at a time.", 413)
+        return paths
+    except ApiError:
+        raise
+    except Exception:
+        raise ApiError("Could not open the native file dialog. Type the path instead.", 500) from None
+    finally:
+        if root is not None:
+            try:
+                root.destroy()
+            except Exception:
+                # Tcl can already be shutting down after a native dialog error.
+                pass
 
 
 def _job_snapshot(job: dict) -> dict:
@@ -315,7 +365,7 @@ def _sha256_stream(path: Path) -> str:
     return digest.hexdigest()
 
 
-def _hub_upload(store, body: dict) -> dict:
+def _hub_upload(store, body: dict, *, client: hub_mod.HubClient | None = None) -> dict:
     raw_path = body.get("path")
     if not isinstance(raw_path, str) or not raw_path.strip():
         raise ApiError("Choose a package file to upload.")
@@ -369,7 +419,8 @@ def _hub_upload(store, body: dict) -> dict:
             raise ApiError("Package changed while it was being prepared. Try again.")
     except OSError as exc:
         raise ApiError(f"Package file could not be read: {exc}") from None
-    client = _hub_client(store)
+    if client is None:
+        client = _hub_client(store)
     try:
         created = client.create_mod(meta)
     except hub_mod.HubError as exc:
@@ -498,6 +549,76 @@ def _redact_secret(text: str, secret: str) -> str:
     if secret:
         message = message.replace(secret, "[redacted]")
     return message
+
+
+_SAFE_PREVIEW_MESSAGES = frozenset({
+    "Choose a direct package or directory, not a link.",
+    "Format not verified. Extract it using the vendor’s instructions, then choose the extracted folder. For a native RWP, use RailWorks Utilities if direct preview fails.",
+    "Nested package format not verified; extract it separately using the vendor instructions.",
+    "Could not locate the executable to run.",
+    "Explicit destinations must start with Assets, Content, Manuals or PackageInfo.",
+    "Cannot stage ZIP-compatible package: Archive exceeds staging limits or available disk space.",
+    "Cannot stage ZIP-compatible package: ZIP contains a non-regular file.",
+})
+_PREVIEW_PASSWORD_REASONS = {
+    "This package is key/password protected. Enter the vendor key and analyse again.": Reason.ARCHIVE_PASSWORD_REQUIRED,
+    "Incorrect key/password for this package.": Reason.ARCHIVE_PASSWORD_INVALID,
+    "Incorrect key/password, or the archive uses AES encryption not supported by the built-in ZIP reader.": Reason.ARCHIVE_PASSWORD_INVALID,
+}
+_RAR_REASONS = {
+    ArchiveReason.RAR_TOOL_MISSING: Reason.RAR_TOOL_MISSING,
+    ArchiveReason.PASSWORD_REQUIRED: Reason.ARCHIVE_PASSWORD_REQUIRED,
+    ArchiveReason.PASSWORD_INVALID: Reason.ARCHIVE_PASSWORD_INVALID,
+    ArchiveReason.TIMEOUT: Reason.ARCHIVE_TIMEOUT,
+    ArchiveReason.INVALID: Reason.ARCHIVE_INVALID,
+    ArchiveReason.UNSAFE: Reason.ARCHIVE_UNSAFE,
+    ArchiveReason.LIMIT: Reason.ARCHIVE_LIMIT,
+    ArchiveReason.STAGING_FAILED: Reason.ARCHIVE_STAGING_FAILED,
+}
+
+
+def _public_preview_error(exc: Exception) -> tuple[ApiError, Reason]:
+    if type(exc) is ArchivePreviewError and type(getattr(exc, "reason", None)) is str:
+        try:
+            archive_reason = ArchiveReason(exc.reason)
+        except ValueError:
+            pass
+        else:
+            reason = _RAR_REASONS.get(archive_reason)
+            if reason is not None:
+                return ApiError(str(ArchivePreviewError(archive_reason))), reason
+    if isinstance(exc, FileNotFoundError):
+        return ApiError("The package or one of its files was not found. Check the path and preview again.", 404), Reason.SOURCE_MISSING
+    if type(exc) is ValueError and exc.args and type(exc.args[0]) is str:
+        message = exc.args[0]
+        if message in _SAFE_PREVIEW_MESSAGES:
+            return ApiError(message), Reason.PREVIEW_FAILED
+        password_reason = _PREVIEW_PASSWORD_REASONS.get(message.removeprefix("Cannot stage ZIP-compatible package: "))
+        if password_reason is not None:
+            return ApiError(message), password_reason
+    if isinstance(exc, PermissionError):
+        return ApiError("The package or staging files could not be read. Check file permissions and preview again.", 403), Reason.PREVIEW_FAILED
+    if isinstance(exc, (ValueError, OSError)):
+        return ApiError("The package could not be read. Verify its format and that the download is complete."), Reason.PREVIEW_FAILED
+    return ApiError("Preview failed unexpectedly. No install was started.", 500), Reason.PREVIEW_FAILED
+
+
+def _install_update_id(value) -> int | None:
+    if value is None or value == "":
+        return None
+    if isinstance(value, str) and value.isascii() and value.isdecimal() and len(value) <= 19:
+        value = int(value)
+    return _positive_int(value, "update_mod_id")
+
+
+def _tracked_hub_scope(store) -> tuple[str, bytes, str, hub_mod.HubClient]:
+    # Constructing the client validates the configuration without contacting the Hub.
+    try:
+        client = _hub_client(store)
+    except ApiError:
+        raise ApiError("Configure a valid Hub URL and token in Settings before reviewing an upload.") from None
+    parsed = urllib.parse.urlsplit(client.base_url)
+    return client.base_url, hashlib.sha256(client.token.encode("ascii")).digest(), parsed.netloc, client
 
 
 def _dependency_label(item) -> str:
@@ -801,7 +922,7 @@ class Handler(BaseHTTPRequestHandler):
         return store
 
     def _send_json(self, payload: dict, status: int = 200) -> None:
-        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        body = encode_payload(payload)
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
@@ -811,13 +932,13 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    def _read_json(self) -> dict:
+    def _read_json(self, *, max_bytes: int = 20 * 1024 * 1024) -> dict:
         if self.headers.get_content_type() != "application/json":
             raise ApiError("Expected application/json", 415)
         length = int(self.headers.get("Content-Length") or 0)
         if length < 0:
             raise ApiError("Invalid Content-Length")
-        if length > 20 * 1024 * 1024:
+        if length > max_bytes:
             raise ApiError("Request body too large", 413)
         raw = self.rfile.read(length) if length else b"{}"
         try:
@@ -878,6 +999,12 @@ class Handler(BaseHTTPRequestHandler):
         try:
             result = callback(store)
             self._send_json(result if isinstance(result, dict) else {"ok": True, "data": result})
+        except _InstallPlanUnavailable:
+            self._send_json({
+                "ok": False,
+                "error": "Install plan expired or not found; analyse the package again.",
+                "code": "install_plan_unavailable",
+            }, 404)
         except ApiError as exc:
             self._send_json({"ok": False, "error": str(exc)}, exc.status)
         except FileNotFoundError as exc:
@@ -889,6 +1016,216 @@ class Handler(BaseHTTPRequestHandler):
             self._send_json({"ok": False, "error": f"Internal error: {exc}"}, 500)
         finally:
             store.close()
+
+    def _handle_diagnostics(self) -> None:
+        if not self._local_allowed():
+            self._send_json({"ok": False, "error": "Use the local app to access the API."}, 403)
+            return
+        diagnostics = self.server.diagnostics
+        if self.command == "GET":
+            self._send_json(diagnostics.snapshot(APP_VERSION))
+            return
+        try:
+            body = self._read_json(max_bytes=DIAGNOSTICS_REQUEST_MAX_BYTES)
+        except (ApiError, ValueError, RecursionError) as exc:
+            status = exc.status if isinstance(exc, ApiError) else 400
+            self._send_json({"ok": False, "error": "Invalid diagnostic event request."}, status)
+            return
+        if body.get("event") == "queue_skip":
+            event = Event.QUEUE_SKIP
+        elif body.get("event") == "queue_cancel":
+            event = Event.QUEUE_CANCEL
+        else:
+            self._send_json({"ok": False, "error": "Unknown diagnostic event."}, 400)
+            return
+        diagnostics.record(event, Outcome.OK, Reason.USER_ACTION)
+        self._send_json({"ok": True})
+
+    def _preview_install(self, store, body: dict) -> dict:
+        diagnostics = self.server.diagnostics
+        try:
+            source = body.get("source")
+            if not isinstance(source, str) or not (source := source.strip().strip('"')):
+                raise ApiError("No source path given.")
+            expected_hash = str(body.get("expected_sha256") or "").lower()
+            raw_overrides = body.get("overrides")
+            if raw_overrides is not None and not isinstance(raw_overrides, dict):
+                raise ApiError("overrides must be an object.")
+            overrides = dict(raw_overrides or {})
+            update_mod_id = _install_update_id(body.get("update_mod_id", overrides.pop("update_mod_id", None)))
+            # Older manifest-update clients supplied the expected checksum at
+            # preview and the target ID only at commit. Bind an unambiguous
+            # target now rather than letting commit select a different mod.
+            if update_mod_id is None and expected_hash:
+                matching = {row["mod_id"] for row in store.list_updates() if row["sha256"].lower() == expected_hash}
+                if len(matching) == 1:
+                    update_mod_id = matching.pop()
+            if update_mod_id is not None:
+                overrides["update_mod_id"] = update_mod_id
+            key_id = _preview_key(store, body, overrides)
+        except (ApiError, ValueError, OverflowError):
+            diagnostics.record(Event.PREVIEW, Outcome.FAILED, Reason.INVALID_REQUEST)
+            raise
+        try:
+            plan = analyze(store, source, overrides=overrides)
+        except Exception as exc:
+            public_error, reason = _public_preview_error(exc)
+            diagnostics.record(Event.PREVIEW, Outcome.FAILED, reason)
+            raise public_error from None
+        token = plan["token"]
+        if expected_hash and plan["source_sha256"].lower() != expected_hash:
+            discard_plan(token)
+            diagnostics.record(Event.PREVIEW, Outcome.FAILED, Reason.CHECKSUM_MISMATCH)
+            raise ApiError("Selected package does not match the manifest checksum.")
+        if update_mod_id is not None and (plan.get("update") or {}).get("mod_id") != update_mod_id:
+            discard_plan(token)
+            diagnostics.record(Event.PREVIEW, Outcome.FAILED, Reason.INVALID_REQUEST)
+            raise ApiError("The mod selected for update is no longer available.")
+        previews = self.server.install_previews
+        if len(previews) >= MAX_INSTALL_PREVIEWS:
+            oldest = next(iter(previews))
+            previews.pop(oldest)
+            discard_plan(oldest)
+        previews[token] = _InstallPreview(update_mod_id)
+        reason = Reason.RAR_READ if plan.get("source_type") == "rar" else Reason.NONE
+        diagnostics.record(Event.PREVIEW, Outcome.OK, reason)
+        response = {"ok": True, "plan": plan}
+        if key_id is not None:
+            response["key_id"] = key_id
+        return response
+
+    def _commit_install(self, store, body: dict) -> dict:
+        diagnostics = self.server.diagnostics
+        token = body.get("token")
+        if not isinstance(token, str) or not token:
+            diagnostics.record(Event.COMMIT, Outcome.FAILED, Reason.INVALID_REQUEST)
+            raise ApiError("Missing plan token.")
+        preview = self.server.install_previews.pop(token, None)
+        if preview is None:
+            diagnostics.record(Event.COMMIT, Outcome.FAILED, Reason.PLAN_UNAVAILABLE)
+            # Only this definitive pre-dispatch refusal permits a fresh review
+            # without first checking for changes from this commit attempt.
+            raise _InstallPlanUnavailable
+        try:
+            # The confirmation form can explicitly link a stored key as mod
+            # metadata. Unlike a preview key, this never decrypts any source.
+            requested_key = body.get("key_id")
+            if requested_key not in (None, "") and not store.get_key(_positive_int(requested_key, "key_id")):
+                raise ApiError("The selected license key no longer exists. Preview the package again.")
+            update_mod_id = _install_update_id(body.get("update_mod_id"))
+            if update_mod_id != preview.update_mod_id:
+                raise ApiError("The update target changed. Preview the package again.")
+            body["update_mod_id"] = update_mod_id
+            result = commit(store, token, body)
+        except ApiError:
+            diagnostics.record(Event.COMMIT, Outcome.FAILED, Reason.INVALID_REQUEST)
+            raise
+        except FileNotFoundError:
+            diagnostics.record(Event.COMMIT, Outcome.FAILED, Reason.PLAN_UNAVAILABLE)
+            raise ApiError("The install plan or a file became unavailable. Check Installed Mods before trying again.", 404) from None
+        except (ValueError, KeyError):
+            diagnostics.record(Event.COMMIT, Outcome.FAILED, Reason.COMMIT_FAILED)
+            raise
+        except Exception:
+            diagnostics.record(Event.COMMIT, Outcome.FAILED, Reason.COMMIT_FAILED)
+            raise ApiError("Install failed unexpectedly and may have made changes. Check Installed Mods before trying again.", 500) from None
+        finally:
+            # A failed/uncertain commit also needs a new preview and confirmation.
+            discard_plan(token)
+        if result.get("failed"):
+            diagnostics.record(Event.COMMIT, Outcome.PARTIAL, Reason.FILES_FAILED)
+        elif result.get("status") == "partial":
+            diagnostics.record(Event.COMMIT, Outcome.PARTIAL)
+        else:
+            diagnostics.record(Event.COMMIT, Outcome.OK)
+        return {"ok": True, "result": result}
+
+    def _discard_install(self, body: dict) -> dict:
+        diagnostics = self.server.diagnostics
+        token = str(body.get("token") or "")
+        try:
+            discard_plan(token)
+        except (ValueError, OSError):
+            diagnostics.record(Event.DISCARD, Outcome.FAILED, Reason.DISCARD_FAILED)
+            raise
+        self.server.install_previews.pop(token, None)
+        diagnostics.record(Event.DISCARD, Outcome.OK)
+        return {"ok": True}
+
+    def _tracked_upload_preview(self, store, body: dict) -> dict:
+        try:
+            from .tracked_package import TrackedPackageError, review_tracked
+        except (ImportError, SyntaxError):
+            raise ApiError("Tracked publishing is not available in this build.", 503) from None
+
+        mod_id = _positive_int(body.get("mod_id"), "mod_id")
+        url, auth_digest, destination, _ = _tracked_hub_scope(store)
+        try:
+            result = review_tracked(store, mod_id, HUB_MAX_UPLOAD_BYTES)
+        except TrackedPackageError as exc:
+            # The tracked-package contract guarantees a fixed, displayable error.
+            raise ApiError(str(exc), 409) from None
+        except Exception:
+            raise ApiError("The tracked files could not be verified. Check Installed Mods before reviewing again.", 500) from None
+        reviews = self.server.tracked_reviews
+        now = time.monotonic()
+        for review_id in [key for key, review in reviews.items() if review.expires_at <= now]:
+            reviews.pop(review_id)
+        if len(reviews) >= MAX_TRACKED_REVIEWS:
+            reviews.pop(next(iter(reviews)))
+        review_id = uuid.uuid4().hex
+        metadata = tuple(result[field] for field in TRACKED_MOD_FIELDS)
+        reviews[review_id] = _TrackedReview(mod_id, url, auth_digest, result["fingerprint"], metadata, now + TRACKED_REVIEW_TTL_SECONDS)
+        fields = ("id", *TRACKED_MOD_FIELDS, "file_count", "total_bytes", "files", "files_truncated")
+        return {"ok": True, "review": {**{key: result[key] for key in fields}, "destination": destination, "review_id": review_id}}
+
+    def _tracked_upload(self, store, body: dict) -> dict:
+        try:
+            from .tracked_package import TrackedPackageError, stage_tracked
+        except (ImportError, SyntaxError):
+            raise ApiError("Tracked publishing is not available in this build.", 503) from None
+
+        if body.get("confirm_rights") is not True:
+            raise ApiError("Confirm that you are permitted to redistribute these files before uploading.")
+        review_id = body.get("review_id")
+        if not isinstance(review_id, str) or len(review_id) != 32:
+            raise ApiError("Review the tracked package before uploading.")
+        review = self.server.tracked_reviews.pop(review_id, None)
+        if review is None or review.expires_at <= time.monotonic():
+            raise ApiError("That upload review expired or was already used. Review the mod again.", 409)
+
+        def checked_client() -> hub_mod.HubClient:
+            try:
+                url, auth_digest, _, client = _tracked_hub_scope(store)
+            except ApiError:
+                raise ApiError("The Hub settings changed. Review the destination again before uploading.", 409) from None
+            if url != review.hub_url or auth_digest != review.auth_digest:
+                raise ApiError("The Hub settings changed. Review the destination again before uploading.", 409)
+            return client
+
+        checked_client()
+        try:
+            with stage_tracked(store, review.mod_id, HUB_MAX_UPLOAD_BYTES, review.fingerprint) as package:
+                mod = store.get_mod(review.mod_id)
+                if not mod or mod["status"] != "installed" or tuple(mod[field] for field in TRACKED_MOD_FIELDS) != review.metadata:
+                    raise ApiError("The tracked mod changed. Review it again before uploading.", 409)
+                metadata = dict(zip(TRACKED_MOD_FIELDS, review.metadata))
+                client = checked_client()
+                try:
+                    return _hub_upload(store, {"path": str(package), **metadata}, client=client)
+                except ApiError as exc:
+                    if exc.status == 413:
+                        raise ApiError("The Hub upload limit was exceeded. No retry was started.", 413) from None
+                    raise ApiError("The Hub upload did not complete successfully. Check Publish before reviewing or uploading again.",
+                                   exc.status) from None
+        except TrackedPackageError as exc:
+            raise ApiError(str(exc), 409) from None
+        except ApiError:
+            raise
+        except OSError:
+            raise ApiError("The tracked files changed, are unsafe, or could not be read. Review the mod again.", 409) from None
+        except Exception:
+            raise ApiError("The Hub upload outcome could not be confirmed. Check Publish before reviewing or uploading again.", 500) from None
 
     def _handle_registry_register(self) -> None:
         """Register the RailWorks path without holding a DB handle over the UAC wait.
@@ -1026,6 +1363,9 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 self._static(path.lstrip("/"))
             return
+        if path == "/api/diagnostics":
+            self._handle_diagnostics()
+            return
 
         def handle(store: Store):
             if path == "/api/state":
@@ -1143,26 +1483,23 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/hub/install":
             self._handle_hub_install()
             return
+        if path == "/api/diagnostics":
+            self._handle_diagnostics()
+            return
 
         def handle(store: Store):
+            if path in ("/api/hub/upload/tracked/preview", "/api/hub/upload/tracked"):
+                try:
+                    body = self._read_json(max_bytes=TRACKED_REQUEST_MAX_BYTES)
+                except (ApiError, ValueError, RecursionError) as exc:
+                    status = exc.status if isinstance(exc, ApiError) else 400
+                    raise ApiError("Invalid tracked publishing request.", status) from None
+                if path.endswith("/preview"):
+                    return self._tracked_upload_preview(store, body)
+                return self._tracked_upload(store, body)
             body = self._read_json()
             if path == "/api/install/preview":
-                source = str(body.get("source") or "").strip().strip('"')
-                if not source:
-                    raise ApiError("No source path given")
-                expected_hash = str(body.get("expected_sha256") or "").lower()
-                overrides = dict(body.get("overrides") or {})
-                if body.get("update_mod_id"):
-                    overrides["update_mod_id"] = int(body["update_mod_id"])
-                key_id = _preview_key(store, body, overrides)
-                plan = analyze(store, source, overrides=overrides)
-                if expected_hash and plan["source_sha256"].lower() != expected_hash:
-                    discard_plan(plan["token"])
-                    raise ApiError("Selected package does not match the manifest checksum.")
-                response = {"ok": True, "plan": plan}
-                if key_id is not None:
-                    response["key_id"] = key_id
-                return response
+                return self._preview_install(store, body)
             if path == "/api/hub/test":
                 return _hub_test(store)
             if path == "/api/hub/upload":
@@ -1170,14 +1507,9 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/localisation/parse":
                 return _localisation_parse(body)
             if path == "/api/install/commit":
-                token = str(body.get("token") or "")
-                if not token:
-                    raise ApiError("Missing plan token")
-                result = commit(store, token, body)
-                return {"ok": True, "result": result}
+                return self._commit_install(store, body)
             if path == "/api/install/discard":
-                discard_plan(str(body.get("token") or ""))
-                return {"ok": True}
+                return self._discard_install(body)
             if path.startswith("/api/mods/") and path.endswith("/uninstall"):
                 mod_id = int(path.strip("/").split("/")[2])
                 result = uninstall(store, mod_id, force=bool(body.get("force")))
@@ -1297,6 +1629,8 @@ class Handler(BaseHTTPRequestHandler):
                                 value = hub_mod.validate_base_url(value)
                             except ValueError as exc:
                                 raise ApiError(str(exc))
+                        if value != store.get_setting("hub_url", ""):
+                            self.server.tracked_reviews.clear()
                         store.set_setting(key, value)
                     elif key == "library_roots":
                         roots = config.parse_library_roots(value)
@@ -1311,10 +1645,15 @@ class Handler(BaseHTTPRequestHandler):
                             raise ApiError(f"{key} must be a whole number")
                         store.set_setting(key, str(number))
                     else:
+                        if key == "railworks_root" and value != store.get_setting("railworks_root", ""):
+                            self.server.tracked_reviews.clear()
                         store.set_setting(key, str(value))
                 if new_hub_token:
+                    if new_hub_token != store.get_setting("hub_token", ""):
+                        self.server.tracked_reviews.clear()
                     store.set_setting("hub_token", new_hub_token)
                 elif hub_clear:
+                    self.server.tracked_reviews.clear()
                     store.set_setting("hub_token", "")
                 if "railworks_root" in body:
                     status = config.inspect_railworks(store.get_setting("railworks_root", ""))
@@ -1347,12 +1686,13 @@ class Handler(BaseHTTPRequestHandler):
                 with self.server.jobs_lock:
                     if any(j.get("state") == "running" for j in self.server.jobs.values()):
                         raise ApiError("A scan is running. Wait for it to finish before resetting.", 409)
-                return fresh.reset(
-                    store, keep_settings=keep_settings, keep_keys=keep_keys,
-                )
+                result = fresh.reset(store, keep_settings=keep_settings, keep_keys=keep_keys)
+                self.server.install_previews.clear()
+                self.server.tracked_reviews.clear()
+                return result
             if path == "/api/browse":
-                path_value = _browse_dialog(str(body.get("kind") or "file"))
-                return {"ok": True, "path": path_value}
+                kind = str(body.get("kind") or "file")
+                return {"ok": True, ("paths" if kind == "files" else "path"): _browse_dialog(kind)}
             raise ApiError("Unknown API endpoint", 404)
 
         self._with_store(handle)
@@ -1379,6 +1719,10 @@ class ModManagerServer(ThreadingHTTPServer):
         super().__init__(address, Handler)
         self.db_path = db_path
         self.operation_lock = threading.RLock()
+        self.diagnostics = Diagnostics()
+        # Preview mutations are serialized by the local API's operation lock.
+        self.install_previews: dict[str, _InstallPreview] = {}
+        self.tracked_reviews: dict[str, _TrackedReview] = {}
         self.jobs: dict[str, dict] = {}
         self.jobs_lock = threading.RLock()
         self.registry_lock = threading.Lock()
