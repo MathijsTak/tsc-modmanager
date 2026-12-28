@@ -539,48 +539,37 @@ class HubProxyTests(LocalApiCase):
 
         self.request("GET", "/api/hub/mods/99/plan", status=404)
 
-    def test_upload_validates_and_forwards_metadata(self):
+    def test_tracked_upload_checks_package_and_forwards_reviewed_metadata(self):
         self.configure_hub()
-        source = make_zip(self.temp / "Route.zip", {"Assets/Route/a.bin": b"route"})
+        members = {"Assets/QA/Route/a.bin": b"route"}
+        source = make_zip(self.temp / "Private Original.zip", members)
+        plan = self.request("POST", "/api/install/preview", {"source": str(source)})["plan"]
+        mod_id = self.request("POST", "/api/install/commit", {"token": plan["token"],
+                              "name": "Route", "version": "2.0", "category": "freeware"})["result"]["mod_id"]
+        review = self.request("POST", "/api/hub/upload/tracked/preview", {"mod_id": mod_id})["review"]
+        self.assertEqual(self.stub.requests, [])
         self.stub.next_id = 7
-        data = self.request("POST", "/api/hub/upload", {
-            "path": str(source),
-            "dependencies": ["assetpack"],
-            "localised": "[V2.0] -> Apeldoorn -> Utrecht",
-            "category": "freeware",
+        data = self.request("POST", "/api/hub/upload/tracked", {
+            "review_id": review["review_id"], "confirm_rights": True,
         })
         self.assertEqual(data["mod"]["id"], 7)
         meta = self.stub.created_meta[0]
-        self.assertEqual(meta["filename"], "Route.zip")
-        self.assertEqual(meta["size"], source.stat().st_size)
-        self.assertEqual(meta["sha256"], sha(source.read_bytes()))
-        self.assertEqual(meta["dependencies"], ["assetpack"])
-        self.assertIn("localised", meta)
-        self.assertEqual(self.stub.uploaded[7], source.read_bytes())
-
-        activity = json.dumps(self.store.recent_activity(100))
-        self.assertIn("Route.zip", activity)
-        self.assertNotIn(TOKEN, activity)
-
-    def test_upload_rejections(self):
-        self.configure_hub()
-        bad = self.temp / "bad.tar"
-        bad.write_bytes(b"nope")
-        self.request("POST", "/api/hub/upload", {"path": str(bad)}, status=400)
-        self.request("POST", "/api/hub/upload", {"path": str(self.temp / "missing.zip")}, status=400)
-
-        link = self.temp / "link.zip"
-        link.symlink_to(bad)
-        self.request("POST", "/api/hub/upload", {"path": str(link)}, status=400)
-
-        source = make_zip(self.temp / "dup.zip", {"Assets/x.txt": b"x"})
         self.stub.create_status = 409
-        self.request("POST", "/api/hub/upload", {"path": str(source)}, status=409)
-
-        self.stub.create_status = 201
-        self.stub.server.stub.create_status = 201
-        self.request("POST", "/api/hub/upload", {"path": str(source), "dependencies": "nope"},
-                     status=400)
+        self.stub.create_error = "private synthetic Hub error"
+        retry = self.request("POST", "/api/hub/upload/tracked/preview", {"mod_id": mod_id})["review"]
+        failure = self.request("POST", "/api/hub/upload/tracked", {
+            "review_id": retry["review_id"], "confirm_rights": True,
+        }, status=409)
+        self.assertNotIn(self.stub.create_error, failure["error"])
+        self.assertEqual(self.stub.request_paths("PUT"), ["/api/mods/7/package"])
+        for field in ("name", "version", "provider", "product", "category"):
+            self.assertEqual(meta[field], review[field])
+        payload = self.stub.uploaded[7]
+        self.assertEqual(meta["filename"], f"tracked-mod-{mod_id}.zip")
+        self.assertEqual(meta["size"], len(payload))
+        self.assertEqual(meta["sha256"], sha(payload))
+        with zipfile.ZipFile(io.BytesIO(payload)) as archive:
+            self.assertEqual({name: archive.read(name) for name in archive.namelist()}, members)
 
     def test_localisation_parse_endpoint(self):
         try:
@@ -742,11 +731,11 @@ class HubInstallTests(LocalApiCase):
 
 
 class VersionTests(LocalApiCase):
-    def test_version_is_060(self):
-        self.assertEqual(APP_VERSION, "0.7.0")
-        self.assertEqual(tscmod.__version__, "0.7.0")
+    def test_version_is_0_8_0(self):
+        self.assertEqual(APP_VERSION, "0.8.0")
+        self.assertEqual(tscmod.__version__, "0.8.0")
         health = self.request("GET", "/api/health")
-        self.assertEqual(health["version"], "0.7.0")
+        self.assertEqual(health["version"], "0.8.0")
 
 
 if __name__ == "__main__":

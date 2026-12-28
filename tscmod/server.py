@@ -23,13 +23,18 @@ from .diagnostics import Diagnostics, Event, Outcome, Reason, encode_payload
 from .installer import analyze, commit, discard_plan, sha256_file, uninstall, verify_mod
 from .store import Store
 
-APP_VERSION = "0.7.0"
+APP_VERSION = "0.8.0"
 WEB_DIR = Path(__file__).resolve().parent.parent / "web"
 BROWSE_MAX_FILES = 100
 BROWSE_MAX_PATH_LENGTH = 32768
 BROWSE_MAX_RESPONSE_BYTES = 1024 * 1024
 DIAGNOSTICS_REQUEST_MAX_BYTES = 4096
 TRACKED_REQUEST_MAX_BYTES = 4096
+LEGACY_HUB_UPLOAD = "/api/hub/upload"
+TRACKED_HUB_PREVIEW = "/api/hub/upload/tracked/preview"
+TRACKED_HUB_UPLOAD = "/api/hub/upload/tracked"
+TRACKED_HUB_FILES = "/api/hub/upload/tracked/files"
+TRACKED_FILES_MAX_OFFSET = 25_000
 MAX_INSTALL_PREVIEWS = 100
 MAX_TRACKED_REVIEWS = 32
 TRACKED_REVIEW_TTL_SECONDS = 300
@@ -365,22 +370,12 @@ def _sha256_stream(path: Path) -> str:
     return digest.hexdigest()
 
 
-def _hub_upload(store, body: dict, *, client: hub_mod.HubClient | None = None) -> dict:
-    raw_path = body.get("path")
-    if not isinstance(raw_path, str) or not raw_path.strip():
-        raise ApiError("Choose a package file to upload.")
-    package = Path(raw_path.strip().strip('"')).expanduser()
-    if package.is_symlink():
-        raise ApiError("Choose the package file itself, not a link.")
-    if not package.is_file():
-        raise ApiError("Package file not found.")
-    suffix = package.suffix.casefold()
-    if suffix not in hub_mod.PACKAGE_EXTS:
-        raise ApiError("Unsupported package type. Allowed: " + ", ".join(hub_mod.PACKAGE_EXTS))
-    try:
-        size = int(package.stat().st_size)
-    except OSError as exc:
-        raise ApiError(f"Package file could not be read: {exc}") from None
+def _hub_upload(store, staged: dict, *, client: hub_mod.HubClient) -> dict:
+    """Send the server-staged ZIP, never an HTTP request body or a user path."""
+    package = staged["path"]
+    if not isinstance(package, Path) or package.suffix != ".zip" or package.is_symlink() or not package.is_file():
+        raise ApiError("The staged tracked ZIP is unavailable.", 409)
+    size = package.stat().st_size
     if size <= 0:
         raise ApiError("Package file is empty.")
     if size > HUB_MAX_UPLOAD_BYTES:
@@ -389,38 +384,11 @@ def _hub_upload(store, body: dict, *, client: hub_mod.HubClient | None = None) -
     meta: dict = {"filename": package.name, "size": size, "sha256": digest}
     for field, limit in (("name", 512), ("version", 128), ("provider", 256),
                          ("product", 256), ("category", 128)):
-        value = _optional_text(body, field, limit=limit)
+        value = _optional_text(staged, field, limit=limit)
         if value:
             meta[field] = value
-    dependencies = body.get("dependencies")
-    if dependencies is not None:
-        if not isinstance(dependencies, list):
-            raise ApiError("dependencies must be a list of hub mod slugs.")
-        cleaned: list[str] = []
-        for item in dependencies:
-            if not isinstance(item, str) or not item.strip():
-                raise ApiError("dependencies must be a list of hub mod slugs.")
-            slug = item.strip()
-            if len(slug) > 200:
-                raise ApiError("A dependency slug is too long.")
-            if slug not in cleaned:
-                cleaned.append(slug)
-        meta["dependencies"] = cleaned
-    localised = body.get("localised")
-    if localised is not None:
-        if not isinstance(localised, str):
-            raise ApiError("localised must be text.")
-        if len(localised.encode("utf-8")) > LOCALISATION_MAX_BYTES:
-            raise ApiError("localised text is too large (64 KiB maximum).")
-        if localised.strip():
-            meta["localised"] = localised
-    try:
-        if int(package.stat().st_size) != size:
-            raise ApiError("Package changed while it was being prepared. Try again.")
-    except OSError as exc:
-        raise ApiError(f"Package file could not be read: {exc}") from None
-    if client is None:
-        client = _hub_client(store)
+    if package.stat().st_size != size:
+        raise ApiError("The staged tracked ZIP changed before upload.", 409)
     try:
         created = client.create_mod(meta)
     except hub_mod.HubError as exc:
@@ -437,7 +405,7 @@ def _hub_upload(store, body: dict, *, client: hub_mod.HubClient | None = None) -
         if exc.status == 413:
             raise ApiError(exc.message, 413) from None
         raise ApiError(exc.message, 502) from None
-    store.log("hub.upload", f"{package.name} ({size} bytes) -> hub mod {hub_id}")
+    store.log("hub.upload", f"Tracked package ({size} bytes) -> hub mod {hub_id}")
     mod = None
     try:
         mod = client.get_mod(hub_id)
@@ -617,8 +585,7 @@ def _tracked_hub_scope(store) -> tuple[str, bytes, str, hub_mod.HubClient]:
         client = _hub_client(store)
     except ApiError:
         raise ApiError("Configure a valid Hub URL and token in Settings before reviewing an upload.") from None
-    parsed = urllib.parse.urlsplit(client.base_url)
-    return client.base_url, hashlib.sha256(client.token.encode("ascii")).digest(), parsed.netloc, client
+    return client.base_url, hashlib.sha256(client.token.encode("ascii")).digest(), client.base_url, client
 
 
 def _dependency_label(item) -> str:
@@ -890,10 +857,13 @@ def _start_scan_job(server, root: str, route_ids, include_scenarios: bool) -> st
             finally:
                 store.close()
                 store = None
-            set_job(state="done", result=result, progress={
-                "current": result["routes"] + result["scenarios"],
-                "total": result["routes"] + result["scenarios"],
-                "label": "Scan complete",
+            partial = result.get("partial", False)
+            saved_steps = result["routes"] + result["scenarios"]
+            # A partial job is terminal but never has a verified denominator.
+            set_job(state="partial" if partial else "done", result=result, progress={
+                "current": saved_steps,
+                "total": 0 if partial else saved_steps,
+                "label": "Scan incomplete" if partial else "Scan complete",
             })
         except Exception as exc:  # report to the UI instead of killing the server thread
             traceback.print_exc()
@@ -914,6 +884,15 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):  # quieter console
         if os.environ.get("TSCMM_VERBOSE"):
             super().log_message(fmt, *args)
+
+    def log_request(self, code="-", size="-"):
+        if self.command == "POST":
+            path = urllib.parse.urlparse(self.path).path
+            if path in (LEGACY_HUB_UPLOAD, TRACKED_HUB_PREVIEW, TRACKED_HUB_UPLOAD, TRACKED_HUB_FILES):
+                # Never put ignored query values or headers in a publish log.
+                self.log_message('"POST %s" %s %s', path, str(code), str(size))
+                return
+        super().log_request(code, size)
 
     # -- helpers ----------------------------------------------------------
     @property
@@ -1212,7 +1191,7 @@ class Handler(BaseHTTPRequestHandler):
                 metadata = dict(zip(TRACKED_MOD_FIELDS, review.metadata))
                 client = checked_client()
                 try:
-                    return _hub_upload(store, {"path": str(package), **metadata}, client=client)
+                    return _hub_upload(store, {"path": package, **metadata}, client=client)
                 except ApiError as exc:
                     if exc.status == 413:
                         raise ApiError("The Hub upload limit was exceeded. No retry was started.", 413) from None
@@ -1226,6 +1205,43 @@ class Handler(BaseHTTPRequestHandler):
             raise ApiError("The tracked files changed, are unsafe, or could not be read. Review the mod again.", 409) from None
         except Exception:
             raise ApiError("The Hub upload outcome could not be confirmed. Check Publish before reviewing or uploading again.", 500) from None
+
+    def _tracked_upload_files(self, store, body: dict) -> dict:
+        try:
+            from .tracked_package import TrackedPackageError, review_tracked_page
+        except (ImportError, SyntaxError):
+            raise ApiError("Tracked publishing is not available in this build.", 503) from None
+
+        review_id = body.get("review_id")
+        if not isinstance(review_id, str) or len(review_id) != 32:
+            raise ApiError("Review the tracked package before listing its files.", 400)
+        offset = body.get("offset")
+        if type(offset) is not int or offset < 0 or offset > TRACKED_FILES_MAX_OFFSET:
+            raise ApiError("The tracked file page offset is invalid. Review the mod again.", 400)
+        reviews = self.server.tracked_reviews
+        review = reviews.get(review_id)
+        now = time.monotonic()
+        if review is None or review.expires_at <= now:
+            if review is not None:
+                reviews.pop(review_id, None)
+            raise ApiError("That upload review expired or was already used. Review the mod again.", 409)
+        try:
+            url, auth_digest, _, _ = _tracked_hub_scope(store)
+        except ApiError:
+            raise ApiError("The Hub settings changed. Review the destination again before uploading.", 409) from None
+        if url != review.hub_url or auth_digest != review.auth_digest:
+            raise ApiError("The Hub settings changed. Review the destination again before uploading.", 409)
+        try:
+            result = review_tracked_page(store, review.mod_id, HUB_MAX_UPLOAD_BYTES, review.fingerprint, offset)
+        except TrackedPackageError as exc:
+            raise ApiError(str(exc), 409) from None
+        except Exception:
+            raise ApiError("The tracked files could not be verified. Check Installed Mods before reviewing again.", 500) from None
+        if review.expires_at <= time.monotonic():
+            reviews.pop(review_id, None)
+            raise ApiError("That upload review expired or was already used. Review the mod again.", 409)
+        return {"ok": True, "review_id": review_id, "files": result["files"], "offset": result["offset"],
+                "next_offset": result["next_offset"], "file_count": result["file_count"]}
 
     def _handle_registry_register(self) -> None:
         """Register the RailWorks path without holding a DB handle over the UAC wait.
@@ -1477,6 +1493,19 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
+        if path == LEGACY_HUB_UPLOAD:
+            # Preserve a useful response for old local clients without reading
+            # their body or touching a file, database, or remote Hub.
+            self.close_connection = True
+            if not self._local_allowed():
+                self._send_json({"ok": False, "error": "Use the local app to access the API."}, 403)
+                return
+            self._send_json({
+                "ok": False,
+                "error": "Uploading package files by path is no longer supported. "
+                         "Open Installed Mods, select a tracked mod, and use Upload to Hub to review and confirm.",
+            }, 400)
+            return
         if path == "/api/registry/register":
             self._handle_registry_register()
             return
@@ -1488,22 +1517,28 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         def handle(store: Store):
-            if path in ("/api/hub/upload/tracked/preview", "/api/hub/upload/tracked"):
+            if path in (TRACKED_HUB_PREVIEW, TRACKED_HUB_UPLOAD, TRACKED_HUB_FILES):
                 try:
                     body = self._read_json(max_bytes=TRACKED_REQUEST_MAX_BYTES)
                 except (ApiError, ValueError, RecursionError) as exc:
                     status = exc.status if isinstance(exc, ApiError) else 400
                     raise ApiError("Invalid tracked publishing request.", status) from None
-                if path.endswith("/preview"):
+                if path == TRACKED_HUB_PREVIEW:
+                    if body.keys() - {"mod_id"}:
+                        raise ApiError("Tracked upload review accepts only an Installed Mods selection.")
                     return self._tracked_upload_preview(store, body)
+                if path == TRACKED_HUB_FILES:
+                    if body.keys() - {"review_id", "offset"}:
+                        raise ApiError("Tracked file paging accepts only a review and offset. Review the mod again.")
+                    return self._tracked_upload_files(store, body)
+                if body.keys() - {"review_id", "confirm_rights"}:
+                    raise ApiError("Review a tracked mod in Installed Mods and confirm redistribution to upload.")
                 return self._tracked_upload(store, body)
             body = self._read_json()
             if path == "/api/install/preview":
                 return self._preview_install(store, body)
             if path == "/api/hub/test":
                 return _hub_test(store)
-            if path == "/api/hub/upload":
-                return _hub_upload(store, body)
             if path == "/api/localisation/parse":
                 return _localisation_parse(body)
             if path == "/api/install/commit":

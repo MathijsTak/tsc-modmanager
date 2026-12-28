@@ -31,6 +31,7 @@ _CHANGED = "A tracked file has changed since installation or review. Verify the 
 _STALE = "The tracked mod or RailWorks folder changed. Review the mod again before uploading."
 _LIMIT = "The tracked mod exceeds the Hub package size or file-count limit."
 _STAGING = "The tracked ZIP could not be staged locally."
+_PAGE = "The tracked file page request is invalid. Review the mod again."
 _ACTIVE = {"installed", "preexisting", "captured_changed"}
 _METADATA = ("id", "name", "version", "provider", "product", "category")
 _DIGEST = re.compile(r"[a-fA-F0-9]{64}\Z")
@@ -470,6 +471,42 @@ def review_tracked(store, mod_id: int, max_bytes: int) -> dict:
     return dict(manifest.metadata, file_count=len(manifest.members), total_bytes=manifest.total,
                 files=shown, files_truncated=len(shown) != len(manifest.members),
                 fingerprint=_review_fingerprint(manifest, signatures))
+
+
+def review_tracked_page(store, mod_id: int, max_bytes: int, fingerprint: str, offset: int) -> dict:
+    """Return a bounded page of one already reviewed manifest.
+
+    Every page re-verifies the current manifest and file identities against the
+    fingerprint created by :func:`review_tracked`; a page can never be served
+    from a different manifest or after a reviewed file changed.
+    """
+    if not isinstance(fingerprint, str) or not _DIGEST.fullmatch(fingerprint):
+        raise TrackedPackageError(_STALE)
+    if type(offset) is not int or offset < 0 or offset > _MAX_FILES:
+        raise TrackedPackageError(_PAGE)
+    manifest = _manifest(store, mod_id, max_bytes)
+    with _root_nodes(manifest.root) as tree:
+        signatures = _signatures(tree, manifest)
+    if _review_fingerprint(manifest, signatures) != fingerprint:
+        raise TrackedPackageError(_STALE)
+    _assert_manifest(store, mod_id, max_bytes, manifest)
+    if offset >= len(manifest.members):
+        raise TrackedPackageError(_PAGE)
+    shown = []
+    used = 0
+    end = offset
+    # Keep the same per-page file and path-text bounds as the preview. The
+    # returned offset advances by the exact displayed count, so repeated pages
+    # cover every reviewed path without skipping long names.
+    for member in manifest.members[offset:offset + _REVIEW_FILES]:
+        size = len(member.name.encode("utf-8"))
+        if used + size > _REVIEW_NAME_BYTES:
+            break
+        used += size
+        shown.append(member.name)
+        end += 1
+    return {"files": shown, "file_count": len(manifest.members), "offset": offset,
+            "next_offset": end if end < len(manifest.members) else None}
 
 
 class _BoundedWriter:

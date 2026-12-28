@@ -87,7 +87,7 @@ class Sprint7QA(unittest.TestCase):
         return self._start(httpd), contacts
 
     def _send(self, httpd, method, path, body=None, *, headers=None):
-        payload = json.dumps(body).encode() if body is not None else None
+        payload = body if isinstance(body, bytes) or body is None else json.dumps(body).encode()
         request_headers = {"Content-Type": "application/json", **(headers or {})}
         with closing(http.client.HTTPConnection("127.0.0.1", httpd.server_port, timeout=4)) as conn:
             conn.request(method, path, payload, headers=request_headers)
@@ -159,10 +159,18 @@ class Sprint7QA(unittest.TestCase):
         hub, contacts = self._hub()
         address = self._set_hub(hub)
         installed_before = self._installed_state(mod_id)
+        raw_archive = self._make_zip("S7QA-untracked.zip", {"Assets/S7QA/Raw/decoy.bin": b"not tracked"})
+        refusal, _, raw = self._local("POST", "/api/hub/upload",
+                                      {"path": str(raw_archive), "confirm_rights": True}, status=400)
+        self.assertIn("Installed Mods", refusal["error"])
+        self.assertIn("Upload to Hub", refusal["error"])
+        self.assertNotIn(os.fsencode(raw_archive), raw)
+        self.assertEqual(contacts, [])
+        self.assertEqual(hub.store.list_mods(), [])
         review = self._review(mod_id)
         self.assertEqual(contacts, [])
         self._assert_clean(hub)
-        self.assertEqual(review["destination"], address)
+        self.assertEqual(review["destination"], "http://" + address)
         self.assertEqual(set(review["files"]), set(self.active))
         self.assertEqual(review["file_count"], len(self.active))
         self.assertEqual(review["total_bytes"], sum(map(len, self.active.values())))
@@ -207,7 +215,7 @@ class Sprint7QA(unittest.TestCase):
         old_review = self._review(mod_id)
         new_destination = self._set_hub(different)
         self._confirm(old_review, status=409)
-        self.assertEqual(self._review(mod_id)["destination"], new_destination)
+        self.assertEqual(self._review(mod_id)["destination"], "http://" + new_destination)
         self.assertEqual(original_contacts, [])
         self.assertEqual(different_contacts, [])
         self.assertEqual(original.store.list_mods(), [])
@@ -277,7 +285,24 @@ class Sprint7QA(unittest.TestCase):
         hub, contacts = self._hub(abort_put=abort_put)
         self._set_hub(hub)
         baseline_source = self._make_zip("S7QA-existing.zip", {"Assets/S7QA/Baseline/asset.bin": b"existing"})
-        baseline = self._local("POST", "/api/hub/upload", {"path": str(baseline_source)})[0]["mod"]
+        baseline_bytes = baseline_source.read_bytes()
+        auth = {"Authorization": "Bearer " + self.auth}
+        # Seed an already published package through the standalone Hub, not the retired Manager route.
+        status, _, raw = self._send(hub, "POST", "/api/mods", {
+            "name": "S7QA existing package", "filename": baseline_source.name,
+            "size": len(baseline_bytes), "sha256": hashlib.sha256(baseline_bytes).hexdigest(),
+        }, headers=auth)
+        self.assertEqual(status, 201, raw)
+        reservation = json.loads(raw)
+        self.assertIs(reservation["ok"], True)
+        status, _, raw = self._send(hub, "PUT", reservation["upload_url"], baseline_bytes,
+                                    headers={**auth, "Content-Type": "application/octet-stream"})
+        self.assertEqual(status, 200, raw)
+        published = json.loads(raw)
+        self.assertIs(published["ok"], True)
+        baseline = published["mod"]
+        self.assertEqual(baseline["id"], reservation["id"])
+        self.assertEqual(baseline["sha256"], hashlib.sha256(baseline_bytes).hexdigest())
         contents_before = self._installed_state(mod_id)
         review = self._review(mod_id)
         self.assertEqual([m["id"] for m in hub.store.list_mods() if m["state"] == "ready"], [baseline["id"]])
@@ -290,7 +315,6 @@ class Sprint7QA(unittest.TestCase):
         self.assertEqual([(m["id"], m["sha256"]) for m in ready], [(baseline["id"], baseline["sha256"])])
         writes = [(method, path) for method, path, _ in contacts if method in ("POST", "PUT")]
         self.assertEqual([method for method, _ in writes], ["POST", "PUT"])
-        auth = {"Authorization": "Bearer " + self.auth}
         failed_download, _, _ = self._send(hub, "GET", writes[-1][1], headers=auth)
         self.assertIn(failed_download, (404, 409))
         existing_status, _, existing = self._send(hub, "GET", f"/api/mods/{baseline['id']}/package", headers=auth)

@@ -26,6 +26,7 @@ from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
 
+from .config import sevenzip_launch_options
 from .naming import (
     UnsafePath,
     decode_legacy_zip_name,
@@ -189,19 +190,20 @@ def _extract_zip(source: Path, dest: Path, *, encoding: str | None = None, passw
 
 def _extract_7z(source: Path, dest: Path, sevenzip: str, password: str | None = None) -> ExtractResult:
     dest.mkdir(parents=True, exist_ok=True)
-    command = [sevenzip, "x", "-y", "-bd", f"-o{str(dest)}"]
+    command = [sevenzip, "x", "-y", "-bd", f"-o{dest.absolute()}"]
     if password:
         command.append(f"-p{password}")
-    command.append(str(source))
+    command.append(str(source.absolute()))
     try:
         # Capture raw bytes: 7-Zip writes its console messages in the OEM code
         # page of the Windows locale, which is not necessarily UTF-8. Decoding
         # with text=True raises inside subprocess and hides the real error.
-        proc = subprocess.run(
-            command, capture_output=True, timeout=3600,
-            stdin=subprocess.DEVNULL,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        )
+        with sevenzip_launch_options(sevenzip) as options:
+            proc = subprocess.run(
+                command, capture_output=True, timeout=3600,
+                stdin=subprocess.DEVNULL,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), **options,
+            )
     except subprocess.TimeoutExpired:
         # Do not include the command line: it may contain a vendor password.
         return ExtractResult(kind="7z", error="7-Zip timed out while reading the package.")
@@ -281,14 +283,15 @@ def remove_staging_tree(path: Path) -> None:
 
 
 def _rar_process(command: list[str], stdout, stderr, *, timeout: float,
-                 stdout_limit: int | None = None, stderr_limit: int | None = None) -> int:
+                 stdout_limit: int | None = None, stderr_limit: int | None = None,
+                 **launch_options) -> int:
     deadline = time.monotonic() + timeout
     try:
         process = subprocess.Popen(
             command, stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE if stdout_limit is not None else subprocess.DEVNULL,
             stderr=subprocess.PIPE if stderr_limit is not None else subprocess.DEVNULL,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), **launch_options,
         )
     except OSError:
         raise ArchivePreviewError(ArchiveReason.RAR_TOOL_MISSING) from None
@@ -503,7 +506,7 @@ def extract_rar_to(source: Path, dest: Path, sevenzip: str | None, *, password: 
                 switches.append(f"-p{password}")
             source_args = ["--", str(snapshot)]
             with tempfile.TemporaryFile(dir=work) as listing, tempfile.TemporaryFile(dir=work) as errors:
-                status = _rar_process(
+                status = _run_rar_tool(
                     [sevenzip, "l", "-slt", *switches, *source_args], listing, errors,
                     timeout=60, stdout_limit=_RAR_LIST_BYTES, stderr_limit=_RAR_ERROR_BYTES,
                 )
@@ -524,7 +527,7 @@ def extract_rar_to(source: Path, dest: Path, sevenzip: str | None, *, password: 
                 include = Path(work).absolute() / "members.txt"
                 include.write_bytes(("\n".join(files) + "\n").encode("utf-8"))
                 with tempfile.TemporaryFile(dir=work) as errors:
-                    status = _rar_process(
+                    status = _run_rar_tool(
                         [sevenzip, "x", "-y", "-bso0", "-aos", "-sns-", "-spd", "-ssc", "-scsUTF-8",
                          f"-i@{include}", f"-o{dest.absolute()}", *switches, *source_args],
                         subprocess.DEVNULL, errors, timeout=3600, stderr_limit=_RAR_ERROR_BYTES,
@@ -543,6 +546,14 @@ def extract_rar_to(source: Path, dest: Path, sevenzip: str | None, *, password: 
         if dest_created and not success:
             remove_staging_tree(dest)
     return ExtractResult(kind="rar", error=_RAR_MESSAGES[reason], error_reason=reason)
+
+
+def _run_rar_tool(command, stdout, stderr, **limits):
+    try:
+        with sevenzip_launch_options(command[0]) as options:
+            return _rar_process(command, stdout, stderr, **limits, **options)
+    except OSError:
+        raise ArchivePreviewError(ArchiveReason.RAR_TOOL_MISSING) from None
 
 
 def extract_zip_to(source: Path, dest: Path, *, encoding: str | None = None, password: str | None = None) -> ExtractResult:

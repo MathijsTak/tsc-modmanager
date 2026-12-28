@@ -8,6 +8,7 @@ import tempfile
 import threading
 import time
 import unittest
+import zipfile
 from pathlib import Path
 from unittest.mock import patch
 
@@ -83,6 +84,89 @@ class NativeScannerTests(unittest.TestCase):
         # Rescanning replaces the route's scans instead of accumulating them.
         native_scanner.scan_routes(self.store, str(self.game))
         self.assertEqual(len(self.store.list_scans()), 3)
+
+    def test_nested_packed_route_beats_directory_placeholder_but_not_mixed_loose_route(self):
+        routes = self.game / "Content" / "Routes"
+
+        def pack(directory):
+            directory.mkdir(parents=True, exist_ok=True)
+            with zipfile.ZipFile(directory / "MainContent.ap", "w") as archive:
+                archive.writestr("RouteProperties.xml", "<RouteName>Packed Name</RouteName>")
+                archive.writestr("Networks/Tracks.bin", blueprint_xml("packed-track"))
+                archive.writestr("Scenarios/PACKED/ScenarioProperties.xml", "<ScenarioName>Packed Scenario</ScenarioName>")
+                archive.writestr("Scenarios/PACKED/Scenario.bin", blueprint_xml("packed-scenario"))
+
+        pack(routes / "PackedOnly")
+        pack(routes / "ROUTE1")  # Existing fixture contains real loose route and scenario data.
+        (routes / "PackedOnly" / "Scenarios" / "Placeholder").mkdir(parents=True)
+        tiles_only = routes / "LooseTiles" / "Networks"
+        tiles_only.mkdir(parents=True)
+        (tiles_only / "Track.bin").write_text(blueprint_xml("loose-track"), encoding="utf-8")
+        pack(tiles_only.parent)  # Loose tracks without loose route metadata are still genuine.
+
+        listed = {route.route_id: route for route in native_scanner.list_routes(str(self.game))}
+        self.assertEqual(set(listed), {"PackedOnly", "ROUTE1", "LooseTiles"})
+        self.assertTrue(listed["PackedOnly"].is_packed)
+        self.assertEqual(listed["PackedOnly"].name, "Packed Name")
+        self.assertFalse(listed["ROUTE1"].is_packed)
+        self.assertEqual(listed["ROUTE1"].name, "Test Route")
+        self.assertFalse(listed["LooseTiles"].is_packed)
+
+        result = native_scanner.scan_routes(self.store, str(self.game))
+        self.assertEqual((result["routes"], result["scenarios"]), (3, 2))
+        self.assertEqual({(row["route_id"], row["scenario_id"], row["asset_path"])
+                          for row in self.store.all_scan_assets() if row["kind"] in {0, 1}},
+                         {("PackedOnly", "", "Assets/Test/Mod/packed-track.bin"),
+                          ("PackedOnly", "PACKED", "Assets/Test/Mod/packed-scenario.bin"),
+                          ("ROUTE1", "", ASSET), ("ROUTE1", "SC1", ABSENT),
+                          ("LooseTiles", "", "Assets/Test/Mod/loose-track.bin")})
+
+        # An unreadable archive must not override metadata-only or tiles-only
+        # loose evidence, or turn those verified scopes into skipped routes.
+        (routes / "ROUTE1" / "MainContent.ap").write_bytes(b"unreadable archive fixture")
+        (tiles_only.parent / "MainContent.ap").write_bytes(b"unreadable archive fixture")
+        mixed = native_scanner.scan_routes(self.store, str(self.game), ["ROUTE1", "LooseTiles"])
+        self.assertEqual((mixed["saved_routes"], mixed["skipped_routes"], mixed["warning_count"]), (2, 0, 0))
+        self.assertEqual({(row["route_id"], row["asset_path"]) for row in self.store.all_scan_assets()
+                          if row["kind"] == 0 and row["route_id"] != "PackedOnly"},
+                         {("ROUTE1", ASSET), ("LooseTiles", "Assets/Test/Mod/loose-track.bin")})
+
+    def test_loose_payload_read_failure_leaves_snapshot_and_hides_exception_details(self):
+        native_scanner.scan_routes(self.store, str(self.game))
+        before = self.store.list_scans(), self.store.all_scan_assets()
+        read_bytes = Path.read_bytes
+
+        def fail_on_payload(path):
+            if path.name == "data.bin":
+                raise PermissionError("synthetic private error detail")
+            return read_bytes(path)
+
+        with patch.object(Path, "read_bytes", fail_on_payload):
+            result = native_scanner.scan_routes(self.store, str(self.game))
+        self.assertEqual((self.store.list_scans(), self.store.all_scan_assets()), before)
+        self.assertTrue(result["partial"])
+        self.assertEqual((result["saved_routes"], result["skipped_routes"], result["scenarios"],
+                          result["files"], result["references"], result["route_ids"]), (0, 1, 0, 0, 0, []))
+        self.assertEqual(result["warnings"], [native_scanner.SOURCE_WARNING])
+        self.assertNotIn("synthetic private error detail", json.dumps(result))
+
+    def test_loose_scenario_metadata_read_failure_is_partial_without_replacing_route(self):
+        native_scanner.scan_routes(self.store, str(self.game))
+        before = self.store.list_scans(), self.store.all_scan_assets()
+        read_metadata = native_scanner._read_metadata
+
+        def fail_on_scenario(path):
+            if path.name == "ScenarioProperties.xml":
+                raise PermissionError("synthetic private error detail")
+            return read_metadata(path)
+
+        with patch.object(native_scanner, "_read_metadata", side_effect=fail_on_scenario):
+            result = native_scanner.scan_routes(self.store, str(self.game))
+        self.assertEqual((self.store.list_scans(), self.store.all_scan_assets()), before)
+        self.assertTrue(result["partial"])
+        self.assertEqual((result["saved_routes"], result["skipped_routes"], result["scenarios"],
+                          result["files"], result["references"], result["route_ids"]), (0, 1, 0, 0, 0, []))
+        self.assertNotIn("synthetic private error detail", json.dumps(result))
 
     def test_scanner_api_job_and_settings_root_change(self):
         api = serve(port=0, host="127.0.0.1", db_path=str(self.store.path))

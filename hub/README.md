@@ -6,10 +6,10 @@ and package directory. It never opens, migrates or changes the local manager
 database, and the manager never opens the hub database. Only the localisation
 parser (`tscmod/localisation.py`) is shared.
 
-The hub is read-only in the browser: it lists mods and previews dependency
-plans. Uploads and installs go through the manager's **Hub** tab. The manager
-never sends its stored token to a web page; the hub UI asks you to enter the
-same token directly, for that tab only.
+The NAS Hub is read-only in the browser: it lists mods and previews dependency
+plans. In the local manager, start publishing from **Installed mods** and
+install from **Hub → Browse / Install**. The manager never sends its stored
+token to a web page; the Hub UI asks you to enter it for that tab only.
 
 ## Contents
 
@@ -34,13 +34,22 @@ TLS termination or certificate management inside the app.
 - A bearer token of at least 16 characters, no whitespace or control
   characters. Generate one with `openssl rand -hex 32`.
 - The manager runs on Windows with Python 3.11+; Python is not required on the
-  NAS because the service runs in the container.
+  NAS because the service runs in the container. When using the Windows bundle,
+  extract it into a directory you trust that other users cannot write to, and
+  keep the app directory trusted.
+
+The Hub image is unchanged by the 7-Zip bundle: it does not include or
+require 7-Zip. Archive preview and extraction happen in the local manager, not
+on the NAS. See [Manager downloads](../README.md#manager-downloads) for the
+Windows x64 candidate ZIP, its separate corresponding-source attachment, and
+the external 7-Zip requirement for source installs and other platforms.
 
 ## Deploy on TrueNAS/HexOS
 
-This pull-only Custom App targets `ghcr.io/mathijstak/tscmod-hub:0.7.0`.
-The tag is **not available before the matching 0.7.0 release is published**.
-Once released, no repository, Dockerfile or build step is needed. For an
+This pull-only Custom App targets `ghcr.io/mathijstak/tscmod-hub:0.8.0`
+for the **unreleased Sprint 8 candidate**. Do not pull this tag until the
+release gates pass and the matching image is published. After publication,
+no repository, Dockerfile or build step is needed. For an
 immutable pin, replace the image reference with
 `ghcr.io/mathijstak/tscmod-hub@sha256:<published-image-digest>` using the
 digest from that release, not the checksum of the manager ZIP.
@@ -87,7 +96,7 @@ or full container inspection output.
 ```yaml
 services:
   hub:
-    image: ghcr.io/mathijstak/tscmod-hub:0.7.0
+    image: ghcr.io/mathijstak/tscmod-hub:0.8.0
     user: "568:568"
     environment:
       TSCMM_HUB_TOKEN: "REPLACE WITH LOCAL SECRET"
@@ -150,7 +159,8 @@ been live-tested on TrueNAS/HexOS.
 
 On a Docker host with Compose v2, save the same YAML as `hub-compose.yml`
 in a private directory outside the repository, readable only by the local
-operator. Replace the mountpoint and token as above, and run after release:
+operator. Replace the mountpoint and token as above, and run only after the
+`0.8.0` image is published:
 
 ```sh
 docker compose -f hub-compose.yml pull hub
@@ -163,7 +173,8 @@ Use the same health and sign-in checks. This is an alternative to the Apps
 UI, not a second deployment to run alongside it on the same dataset.
 
 If you already have the repository, its [`docker-compose.yml`](../docker-compose.yml)
-also pulls `ghcr.io/mathijstak/tscmod-hub:0.7.0`. After release, copy
+pins the same candidate image, `ghcr.io/mathijstak/tscmod-hub:0.8.0`.
+After the image is published, copy
 `hub/.env.example` to `.env` in the repository root, keep it readable only by
 the local operator, and set `TSCMM_HUB_TOKEN` to your generated secret and
 `TSCMM_HUB_DATA` to the existing absolute dataset mountpoint. This file uses
@@ -268,6 +279,9 @@ packages and metadata; keep them private.
 
 The browser UI is read-only; the API is not. It has read endpoints plus the
 metadata/package upload used by the manager, and no delete or edit endpoint.
+The manager's tracked-only publishing flow uses the same v1 metadata
+reservation and package transfer. Existing API clients can still use the
+documented package formats; this is not a local-file picker in the manager.
 All `/api/*` calls require `Authorization: Bearer <token>`; a missing or bad
 token gets `401`. The health probe `/healthz` and static sign-in shell are
 public. JSON request bodies are capped at 1 MiB. A mod reference may be its
@@ -284,7 +298,7 @@ numeric id or slug.
 | `GET /api/mods/{id}/package` | Streams the package with `Content-Length`, `X-Content-SHA256` and a safe `Content-Disposition`; `404` when absent. The data directory path is never revealed. |
 | `GET /api/mods/{id}/plan` | `{ok, installable, mods, missing, cycle}`. `mods` is dependency-first, selected mod last, deduplicated; `missing` lists `{slug, name}`; `cycle` lists participating slugs. No package bytes. |
 
-Typical create/upload flow:
+Example v1 create/upload flow for API clients (not the manager's workflow):
 
 ```sh
 TOKEN='<your token>'
@@ -331,32 +345,22 @@ are keyboard reachable with visible focus and labelled form fields.
 
 ## Client workflow
 
-Starting with **0.7.0**, the local manager separates **Hub → Browse / Install**
-(package list, dependency plans and installs) from **Hub → Publish**
-(upload a local package file, or publish a tracked mod from **Installed
-mods → Details → Upload to Hub**). Optional metadata, localisation and
-dependency fields are collapsed by default. The NAS web page remains
-read-only.
+The local manager separates **Hub → Browse / Install** (ready packages,
+dependency plans and installs) from **Hub → Publish** (review of a tracked
+installed mod). Start the review from **Installed mods → Details → Upload to
+Hub**. There is no ZIP or EXE picker in the publish view.
 
 1. In the manager, open **Hub → Connection settings**, enter the URL and
    token, and choose **Save**. **Test connection** reports the Hub version. The
    token is stored in the local manager database and redacted from settings
    responses; leave the field blank on later saves to keep it. **Forget token**
    clears it and leaves the URL saved.
-2. In **Publish → Upload a local package**, choose a local path (not a link)
-   with an allowed extension. Dependencies are selected from the current
-   remote list as hub slugs. The localisation textarea parses as you type and
-   shows the resulting name/version before upload. A non-empty parsed name or
-   version from that fragment overrides the explicit name/version fields in
-   the hub record; explicit values are used only where parsing yields nothing.
-3. **Upload dependencies first.** A package can be uploaded while a dependency
-   is missing, but its plan reports the missing slug and it is not installable
-   until that dependency is present. Dependencies are explicit metadata, not
-   discovered from package files. Cycles are reported by slug.
-4. In **Browse / Install**, select a mod and **Preview dependency plan**.
+2. In **Browse / Install**, select a mod and **Preview dependency plan**.
    "Already installed" is based on a local installed mod with the same
-   source SHA-256.
-5. **Install with dependencies** downloads every planned package to a private
+   source SHA-256. Plans use explicit Hub dependency metadata; the manager
+   does not infer links from package files or route scans or add them during
+   tracked publishing. Missing dependencies and cycles block installation.
+3. **Install with dependencies** downloads every planned package to a private
    temp directory, verifies size and SHA-256, then analyses and commits in
    dependency-first order. A package whose SHA-256 matches an installed mod is
    skipped. It stops at the first failure; earlier successful installs are not
@@ -365,22 +369,30 @@ read-only.
    block. No local database replacement, cloud sync or automatic upload
    happens.
 
-### Publish a tracked installed mod (0.7.0)
+### Publish a tracked installed mod
 
 In the local manager, open **Installed mods → Details → Upload to Hub**.
-Review the selected mod, the current Hub destination, and the tracked file
-list, count and total size. Other users with access to that Hub may be able
-to download the package. Confirm you have permission to redistribute the
-files, then separately choose **Upload to Hub**. Reviewing or choosing
-**Cancel review** sends nothing. If the destination changes or the review
-goes stale, choose **Review again**.
+Review the mod name/version, full Hub destination URL, tracked paths, full file
+count and total size. The destination is the full normalized credential-free
+URL, including any deployment path. Large lists are shown in bounded pages and
+must all be viewed (**Show next files**) before consenting; the upload includes
+all verified tracked files. Anyone with Hub access may be able to download the
+package. Confirm you have permission to redistribute the files, then
+separately choose
+**Upload to Hub**. Reviewing or choosing **Cancel review** sends nothing. If
+the destination or manifest changes or the review expires, choose **Review
+again** and confirm redistribution again.
 
-The manager builds a temporary ZIP from only the active recorded files. It
-does not scan folders, include untracked files, or reuse the original archive
-or vendor EXE. An incomplete manifest, missing or changed files, or unsafe
-paths (including symlinks or junctions) cause the upload to be refused before
-any transfer. This prevents publishing a different or incomplete package and
-leaves the local install unchanged.
+Before contacting the Hub to publish, the manager rechecks the manifest and
+builds a private temporary ZIP from only the active tracked files. It refuses
+incomplete records, missing files, files that no longer match their recorded
+size or SHA-256, and unsafe paths (including symlinks or junctions). The ZIP
+does not include untracked files, the original installer or archive, or the
+manager's stored keys. The ZIP is cleaned up and the local install is unchanged.
+The manager shows labelled activity indicators and status text for Hub loads,
+plans, installs and tracked uploads, without a percentage when no total is
+known. If an upload outcome is uncertain, check the Hub listing before trying
+again; there is no automatic retry.
 
 The Hub tab currently sends no key/password override during install. A
 password-protected hub package cannot be installed from that tab yet; the
@@ -403,20 +415,20 @@ cUserLocalisedString
 }
 ```
 
-English fallback is exact `en`, then `en-*`, then `english`, then the first
-non-empty language in input order. `fallback_used` is true whenever the chosen
-tag is not English. The result keys are `raw`, `english`, `language_used`,
-`fallback_used`, `name`,
-`version`, `version_raw` and `segments`. Malformed input returns an empty
-result instead of raising.
+An explicit, usable route-name field takes precedence. Otherwise the first
+usable value wins in this order: `en`, `en-*`, `english`, then other languages
+in input order. Non-English route text is preserved and `fallback_used` is
+true when a non-English language fallback is chosen. The result keys are
+`raw`, `english`, `language_used`, `fallback_used`, `name`, `version`,
+`version_raw` and `segments`. Empty or unusable text yields no route name.
 
 `parse_display_string` extracts a leading bracketed version (`[V2.0]`,
 `[v2.0]`, `[V 2.0]`, `[Version 2.0]`, `[2.0]`, optionally followed by `->`)
-or a trailing standalone `V2.0`/`v2.0`/`Version 2.0`. `version` is the numeric
-part; `version_raw` keeps the written token. Chains are split on `->`, empty
-pieces dropped, and joined with ` -> `; apostrophes are preserved. A bare
-`2.0`, a year such as `2024`, `Village`, or a `V2` inside a word is not a
-version.
+or a trailing bracketed or standalone version such as `V2.0` or `Version 2.0`.
+`version` is the numeric part; `version_raw` keeps the written token. Version
+markers are not route segments. Usable segments are joined with ` -> ` and
+apostrophes are preserved; malformed separators yield no name. A bare `2.0`,
+a year such as `2024`, `Village`, or a `V2` inside a word is not a version.
 
 | Input | name | version |
 |---|---|---|
@@ -436,20 +448,19 @@ key prompt offers the same stored-key list plus **Type a new key/password**,
 retries the preview once, and keeps a stored key selected for the commit link.
 Cancel sends nothing.
 
-A stored key is resolved inside the local backend and passed to the installer
-only as its internal password. The value never appears in the plan, response,
-warnings, activity log, UI or an exception; the only key-related field in the
-response is the numeric `key_id`. `/api/keys` never returns values.
+An archive password opens a protected package during local analysis; it can
+come from a stored key or a one-off value. This does not use the clipboard.
+For a serial required by a vendor installer, select a stored key in **Install
+package** and press **Copy selected vendor key** before starting the installer.
+In a run-required preview, use **Existing local key** and the same copy button
+before **Run trusted installer**. The button is disabled until a stored key is
+selected. Paste the serial into the vendor prompt yourself. The manager does
+not copy or paste on selection, preview or launch, and queued packages do not
+inherit the previous key selection.
 
-A stored key (or a one-off key typed in the form or prompt) is used to open a
-password-protected ZIP archive or an EXE payload unpacked with 7-Zip during
-preview; the committed files come from that preview, and the value is not
-written to the plan. A vendor GUI installer cannot have its serial field
-filled automatically: use **License keys → Copy** (or **Copy linked key** in a
-mod's Details) and paste it into the vendor window. Where the platform
-supports it, the manager may copy the linked key to the clipboard when it
-launches the installer; that is only a clipboard convenience, not auto-fill.
-Keys are plaintext in the local SQLite database; keep its directory private.
+Stored values are not displayed, logged, bundled in tracked ZIPs or sent to
+the NAS Hub. Keys are plaintext in the local SQLite database; keep its
+directory private.
 
 ## Tests
 

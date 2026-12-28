@@ -1,6 +1,6 @@
 services:
   hub:
-    image: ghcr.io/mathijstak/tscmod-hub:0.7.0
+    image: ghcr.io/mathijstak/tscmod-hub:0.8.0
     container_name: tscmod-hub
     user: "${PUID:-568}:${PGID:-568}"
     environment:

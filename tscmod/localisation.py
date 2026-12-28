@@ -36,11 +36,10 @@ It returns a flat dict::
         "segments": [...],
     }
 
-English fallback precedence is: exact ``en`` tag, then ``en-*`` (all
-case-insensitive, first in input order), then ``english``; then the first
-non-empty language in input order; then ``""``. Whitespace-only values are
-ignored. A bare display string has no language tag (``language_used == ""``
-and ``fallback_used is False``).
+An explicit name from the requested context wins. Otherwise the first usable
+value wins in this order: exact ``en``, ``en-*``, ``english``, then other
+languages in input order. An explicit or bare display string has no language
+tag (``language_used == ""`` and ``fallback_used is False``).
 
 ``parse_display_string(text)``
 ------------------------------
@@ -51,7 +50,7 @@ Version rules:
 
 * a leading bracketed version: ``[V2.0]``, ``[v2.0]``, ``[V 2.0]``,
   ``[Version 2.0]``, ``[2.0]``, optionally followed by ``->``;
-* otherwise a trailing standalone ``V2.0`` / ``v2.0`` / ``Version 2.0``;
+* a trailing bracketed version or a standalone ``V2.0`` / ``Version 2.0``;
 * ``version`` is the numeric part (``2.0``); ``version_raw`` preserves the
   written token without brackets (``V2.0``, ``v1.2.3``, ``Version 2.0``);
 * ``Village``, ``V2`` inside a word, a year such as ``2024`` and a bare
@@ -64,11 +63,18 @@ preserved and parsing an already-clean name does not invent a version.
 """
 from __future__ import annotations
 
+import html
 import re
 import unicodedata
 from collections.abc import Mapping
+from itertools import islice
 
-__all__ = ["parse_fragment", "parse_display_string"]
+__all__ = ["parse_fragment", "parse_display_string", "metadata_display_name", "display_name"]
+
+MAX_FRAGMENT = 65_536
+MAX_METADATA = 200_000
+MAX_NAME = 200
+_MAX_ENTRIES = 256
 
 # Whitespace collapse for display strings. Python's Unicode \s includes
 # no-break space and the line/paragraph separators emitted by Windows tools.
@@ -76,14 +82,11 @@ _SPACE_RE = re.compile(r"\s+")
 
 # Leading "[V2.0]", "[v1.2.3]", "[V 2.0]", "[Version 2.0]", "[2.0]". A bare
 # bracketed number (no prefix) must contain a dot so "[2024]" is not a version.
-_LEADING_VERSION_RE = re.compile(
-    r"^\[\s*(?P<inner>"
-    r"(?:version|ver\.?|v)\s*\d+(?:\.\d+)*"
-    r"|"
-    r"\d+\.\d+(?:\.\d+)*"
-    r")\s*\]\s*(?:->\s*)?",
-    re.IGNORECASE,
+_BRACKETED_VERSION = (
+    r"\[\s*(?P<inner>(?:version|ver\.?|v)\s*\d+(?:\.\d+)*|\d+\.\d+(?:\.\d+)*)\s*\]"
 )
+_LEADING_VERSION_RE = re.compile(r"^" + _BRACKETED_VERSION + r"\s*(?:->\s*)?", re.IGNORECASE)
+_TRAILING_BRACKET_RE = re.compile(_BRACKETED_VERSION + r"$", re.IGNORECASE)
 
 # The same token shape used for version parsing after a bracketed or trailing
 # token has been located.
@@ -138,6 +141,22 @@ _KNOWN_LANGUAGE_TAGS = {
 }
 
 _ENGLISH_NAME_TAGS = {"english"}
+_LOCALISATION_KEYS = {"localisation", "localization", "localisedstring", "localizedstring",
+                      "cuserlocalisedstring", "cuserlocalizedstring", "languages"}
+_BAD_SEPARATOR_RE = re.compile(r"-\s+>|->\s*>|--+>")
+_XML_TOKEN_RE = re.compile(
+    r"<!--.*?(?:-->|$)|<!\[CDATA\[.*?(?:\]\]>|$)|<\?.*?(?:\?>|$)|"
+    r"<(?P<end>/)?(?P<tag>[A-Za-z_][\w.:-]*)(?=\s|/?>)(?:[^<>]*?)(?P<self>/)?>",
+    re.DOTALL,
+)
+
+
+def _field_key(tag: str) -> str:
+    return tag[:128].strip().replace("_", "").replace("-", "").casefold()
+
+
+def _name_fields(context: str) -> tuple[str, ...]:
+    return (context + "name", context + "displayname", "displayname", "name")
 
 
 def _empty_result() -> dict:
@@ -156,7 +175,8 @@ def _empty_result() -> dict:
 def _normalise(value: str) -> str:
     """NFC-normalise, remove BOMs, trim and collapse internal whitespace."""
     text = unicodedata.normalize("NFC", value)
-    text = text.replace("\ufeff", "")
+    text = "".join(c for c in text if c != "\ufeff" and (c.isprintable() or c.isspace()
+                   or c in "\u200c\u200d"))
     text = _SPACE_RE.sub(" ", text)
     return text.strip()
 
@@ -190,8 +210,9 @@ def parse_display_string(text) -> dict:
     if not isinstance(text, str):
         return result
 
+    text = text[:MAX_FRAGMENT]
     result["raw"] = text
-    normalised = _normalise(text)
+    normalised = _normalise(html.unescape(text))
     if not normalised:
         return result
 
@@ -206,15 +227,24 @@ def parse_display_string(text) -> dict:
         if version:
             rest = rest[leading.end():]
 
-    if not version:
-        trailing = _TRAILING_VERSION_RE.search(rest)
-        if trailing:
-            version, version_raw = _parse_version_token(trailing.group("token"))
-            if version:
-                rest = rest[:trailing.start()]
+    trailing = _TRAILING_BRACKET_RE.search(rest) or _TRAILING_VERSION_RE.search(rest)
+    if trailing:
+        trailing_version, trailing_raw = _parse_version_token(trailing.group(1))
+        if trailing_version:
+            if not version:
+                version, version_raw = trailing_version, trailing_raw
+            rest = rest[:trailing.start()]
 
     rest = rest.strip()
-    segments = _split_segments(rest)
+    segments = []
+    # '>' is only accepted as part of a chain arrow, not as raw/broken markup.
+    if "<" not in rest and ">" not in rest.replace("->", "") and not _BAD_SEPARATOR_RE.search(rest):
+        segments = _split_segments(rest)
+        if not any(ch.isalnum() for piece in segments for ch in piece):
+            segments = []
+        joined = " -> ".join(segments)
+        if len(joined) > MAX_NAME:
+            segments = _split_segments(joined[:MAX_NAME].rstrip(" - >"))
 
     result["name"] = " -> ".join(segments)
     result["version"] = version
@@ -224,7 +254,7 @@ def parse_display_string(text) -> dict:
 
 
 def _tag_key(tag: str) -> str:
-    return unicodedata.normalize("NFC", tag).strip().replace("_", "-").casefold()
+    return unicodedata.normalize("NFC", tag[:128]).strip().replace("_", "-").casefold()
 
 
 def _is_english_tag(tag: str) -> bool:
@@ -299,6 +329,35 @@ def _unquote(value: str) -> str:
     return value.rstrip(",;").strip()
 
 
+def _block_statements(text: str):
+    """Split assignment lines and inline semicolons outside quoted values."""
+    for raw_line in text.splitlines():
+        line = _strip_comment(raw_line).strip()
+        header = re.match(r"^cUserLocali[sz]edString\b", line, re.IGNORECASE)
+        if header:
+            yield "cUserLocalisedString"
+            line = line[header.end():].lstrip().lstrip("{").lstrip()
+        elif line.startswith("{"):
+            line = line[1:].lstrip()
+        quote = ""
+        escaped = False
+        start = 0
+        for index, char in enumerate(line):
+            if escaped:
+                escaped = False
+            elif quote:
+                if char == "\\":
+                    escaped = True
+                elif char == quote:
+                    quote = ""
+            elif char in "\"'" and (index == start or line[index - 1] in " \t="):
+                quote = char
+            elif char in ";}":
+                yield line[start:index].strip()
+                start = index + 1
+        yield line[start:].strip()
+
+
 def _parse_block(text: str) -> tuple[bool, list[tuple[str, str]]]:
     """Parse a pasted cUserLocalisedString block.
 
@@ -309,11 +368,10 @@ def _parse_block(text: str) -> tuple[bool, list[tuple[str, str]]]:
     header_seen = False
     entries: list[tuple[str, str]] = []
 
-    for raw_line in text.splitlines():
-        line = _strip_comment(raw_line).strip()
+    for line in _block_statements(text):
         if not line:
             continue
-        if "cuserlocalisedstring" in line.casefold():
+        if line == "cUserLocalisedString":
             header_seen = True
             continue
         # Brace/punctuation-only lines (opening, closing, "}," etc.).
@@ -329,25 +387,27 @@ def _parse_block(text: str) -> tuple[bool, list[tuple[str, str]]]:
             "",
         )
         tag = tag.strip()
-        if not _is_language_tag(tag):
+        if not _is_language_tag(tag) and _field_key(tag) not in (*_name_fields("route"), *_name_fields("scenario")):
             continue
 
         entries.append((tag, _unquote(match.group("val"))))
+        if len(entries) >= _MAX_ENTRIES:
+            break
 
     return (header_seen or bool(entries)), entries
 
 
 def _entries_from_mapping(source: Mapping) -> list[tuple[str, str]]:
     entries: list[tuple[str, str]] = []
-    for key, value in source.items():
+    for key, value in islice(source.items(), _MAX_ENTRIES):
         if isinstance(key, str) and isinstance(value, str):
-            entries.append((key.strip(), value))
+            entries.append((key[:128].strip(), value))
     return entries
 
 
 def _entries_from_list(items) -> list[tuple[str, str]]:
     entries: list[tuple[str, str]] = []
-    for item in items:
+    for item in islice(items, _MAX_ENTRIES):
         if isinstance(item, Mapping):
             tag = None
             for key in ("language", "lang", "locale", "tag", "code", "culture",
@@ -364,89 +424,152 @@ def _entries_from_list(items) -> list[tuple[str, str]]:
                     text = candidate
                     break
             if tag is not None and isinstance(text, str):
-                entries.append((tag.strip(), text))
+                entries.append((tag[:128].strip(), text))
         elif isinstance(item, (list, tuple)) and len(item) == 2:
             tag, text = item
             if isinstance(tag, str) and isinstance(text, str):
-                entries.append((tag.strip(), text))
+                entries.append((tag[:128].strip(), text))
     return entries
 
 
-def _resolve(entries: list[tuple[str, str]]) -> dict:
-    """Apply the English fallback precedence and parse the chosen text."""
-    result = _empty_result()
-    usable = []
-    for tag, value in entries:
-        if not isinstance(tag, str) or not isinstance(value, str):
+def _language_rank(tag: str) -> int:
+    key = _tag_key(tag)
+    if key == "en":
+        return 0
+    if key.startswith("en-") and len(key) > 3:
+        return 1
+    return 2 if key in _ENGLISH_NAME_TAGS else 3
+
+
+def _resolve(entries: list[tuple[str, str]], context: str) -> dict:
+    """Pick explicit names first, then the highest-priority usable language."""
+    names = _name_fields(context)
+    other_fields = set(_name_fields("route") + _name_fields("scenario")) - set(names)
+    metadata = None
+    precedence = {name: rank for rank, name in enumerate(names)}
+    ordered = sorted(entries, key=lambda entry: precedence.get(_field_key(entry[0]), 4 + _language_rank(entry[0])))
+    for tag, value in ordered:
+        field = _field_key(tag)
+        if field in other_fields or field in _LOCALISATION_KEYS:
             continue
-        if not _normalise(value):
-            continue
-        usable.append((tag.strip(), value))
-
-    if not usable:
-        return result
-
-    chosen = None
-    for tag, value in usable:
-        if _tag_key(tag) == "en":
-            chosen = (tag, value)
-            break
-    if chosen is None:
-        for tag, value in usable:
-            key = _tag_key(tag)
-            if key.startswith("en-") and len(key) > 3:
-                chosen = (tag, value)
-                break
-    if chosen is None:
-        for tag, value in usable:
-            if _tag_key(tag) in _ENGLISH_NAME_TAGS:
-                chosen = (tag, value)
-                break
-    if chosen is None:
-        chosen = usable[0]
-
-    tag, raw_value = chosen
-    parsed = parse_display_string(_normalise(raw_value))
-    result["raw"] = raw_value
-    result["english"] = parsed["english"]
-    result["language_used"] = tag
-    result["fallback_used"] = not _is_english_tag(tag)
-    result["name"] = parsed["name"]
-    result["version"] = parsed["version"]
-    result["version_raw"] = parsed["version_raw"]
-    result["segments"] = parsed["segments"]
-    return result
+        explicit = field in names
+        parsed = parse_display_string(value)
+        parsed["language_used"] = "" if explicit else tag
+        parsed["fallback_used"] = not explicit and not _is_english_tag(tag)
+        if parsed["name"]:
+            return parsed
+        if parsed["version"] and metadata is None:
+            metadata = parsed
+    return metadata if metadata is not None else _empty_result()
 
 
-def parse_fragment(source) -> dict:
-    """Parse a localisation fragment; see the module docstring.
+def _xml_result(text: str, context: str) -> dict:
+    """Read designated name/language leaves, including truncated XML tails.
 
-    Accepts a display string, a ``{language: text}`` mapping, a list of
-    ``{language, text}`` records, or a pasted ``cUserLocalisedString`` block.
-    Any other input, including ``None`` and malformed text, yields an empty
-    result instead of raising.
+    No XML expansion or recovery of arbitrary nested text: an opening tag
+    followed by character data is sufficient, even without its closing tag.
     """
-    if source is None:
-        return _empty_result()
+    fields = _name_fields(context)
+    property_tags = {"c" + context + "properties", context + "properties"}
+    allowed_parents = property_tags | set(fields) | _LOCALISATION_KEYS
+    foreign_fields = set(_name_fields("route") + _name_fields("scenario")) - set(fields)
+    foreign_contexts = foreign_fields | ({"cscenarioproperties", "scenarioproperties"} if context == "route"
+                                         else {"crouteproperties", "routeproperties"})
+    entries: dict[str, list[tuple[str, str]]] = {}
+    entry_count = 0
+    stack: list[str] = []
+    for match in _XML_TOKEN_RE.finditer(text):
+        if not match.group("tag"):
+            continue
+        tag = match.group("tag").rsplit(":", 1)[-1]
+        key = _field_key(tag)
+        if match.group("end"):
+            if key in stack:
+                del stack[len(stack) - 1 - stack[::-1].index(key):]
+            continue
+        if match.group("self"):
+            continue
+        parent = stack[-1] if stack else ""
+        in_context = not any(p in foreign_contexts for p in stack)
+        named = in_context and key in fields and (not stack or parent in allowed_parents
+                                                  or key != "name" and len(stack) == 1)
+        language = in_context and (_is_language_tag(tag) or key == "other") and (
+            not stack or parent in fields or parent in _LOCALISATION_KEYS and all(
+                p in allowed_parents for p in stack[1:]
+            )
+        )
+        if named or language:
+            start = match.end()
+            if text.startswith("<![CDATA[", start):
+                start += len("<![CDATA[")
+                end = text.find("]]>", start)
+            else:
+                end = text.find("<", start)
+            value = text[start:end if end != -1 else None]
+            if value.strip():
+                group = key if named else next((p for p in reversed(stack) if p in fields), "")
+                entries.setdefault(group, []).append((tag, value.strip()))
+                entry_count += 1
+                if entry_count >= _MAX_ENTRIES:
+                    break
+        if len(stack) >= 128:
+            break
+        stack.append(key)
+    candidates = [
+        _resolve(entries.get(key, []), context) for key in (*fields[:2], "name", "displayname", "")
+    ]
+    return next((result for result in candidates if result["name"]),
+                next((result for result in candidates if result["version"]), _empty_result()))
 
+
+def metadata_display_name(xml: str, *, context: str = "route") -> str:
+    """Return only the bounded, human-facing name from route/scenario XML."""
+    return _xml_result(xml[:MAX_METADATA], context)["name"]
+
+
+def parse_fragment(source, *, context: str = "route") -> dict:
+    """Parse a display string, language collection, pasted block, or XML."""
     if isinstance(source, (bytes, bytearray)):
-        try:
-            source = bytes(source).decode("utf-8-sig", errors="replace")
-        except Exception:
-            return _empty_result()
+        source = bytes(source[:MAX_FRAGMENT]).decode("utf-8-sig", errors="replace")
 
     if isinstance(source, str):
-        if not _normalise(source):
+        source = source[:MAX_FRAGMENT]
+        if not source.strip():
             return _empty_result()
+        probe = source.lstrip("\ufeff \t\r\n")
+        if probe.startswith(("&lt;", "&#60;", "&#x3c;", "&#x3C;")):
+            probe = html.unescape(probe)
+        if probe.startswith("<"):
+            return _xml_result(probe, context)
         is_block, entries = _parse_block(source)
         if is_block:
-            return _resolve(entries)
+            return _resolve(entries, context)
         return parse_display_string(source)
 
     if isinstance(source, Mapping):
-        return _resolve(_entries_from_mapping(source))
+        entries = _entries_from_mapping(source)
+        # Flatten one explicitly designated localisation wrapper only; do
+        # not recursively traverse arbitrary objects or incidental metadata.
+        for key, value in islice(source.items(), _MAX_ENTRIES):
+            if not isinstance(key, str) or _field_key(key) not in _LOCALISATION_KEYS:
+                continue
+            if isinstance(value, Mapping):
+                entries.extend(_entries_from_mapping(value))
+            elif isinstance(value, (list, tuple)):
+                entries.extend(_entries_from_list(value))
+            elif isinstance(value, str):
+                candidate = parse_fragment(value, context=context)
+                if candidate["name"]:
+                    entries.append((candidate["language_used"] or "", candidate["raw"]))
+            break
+        return _resolve(entries, context)
 
     if isinstance(source, (list, tuple)):
-        return _resolve(_entries_from_list(source))
+        return _resolve(_entries_from_list(source), context)
 
     return _empty_result()
+
+
+def display_name(source, *, context: str = "route") -> str:
+    """Use the same display-name contract for imports and stored labels."""
+    return parse_fragment(source, context=context)["name"]

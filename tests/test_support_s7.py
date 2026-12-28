@@ -130,7 +130,7 @@ class SupportHTTPTests(unittest.TestCase):
 
     def test_empty_cache_headers_and_local_only(self):
         data, headers, raw = self.request("GET", "diagnostics")
-        self.assertEqual(data, {"ok": True, "version": "0.7.0", "events": []})
+        self.assertEqual(data, {"ok": True, "version": "0.8.0", "events": []})
         self.assertEqual(headers["Cache-Control"], "no-store")
         self.assertEqual(int(headers["Content-Length"]), len(raw))
         for bad in ({"X-TSC-Local": "0"}, {"Origin": "https://synthetic.invalid"}, {"Host": "synthetic.invalid"}, {"Sec-Fetch-Site": "cross-site"}):
@@ -361,7 +361,7 @@ class SupportHTTPTests(unittest.TestCase):
             self.assertEqual(hub.store.list_mods(), [])
         self.assertEqual(set(review), {"id", "name", "version", "provider", "product", "category", "file_count", "total_bytes",
                                        "files", "files_truncated", "destination", "review_id"})
-        self.assertEqual(review["destination"], destination)
+        self.assertEqual(review["destination"], "http://" + destination)
         self.assertEqual(review["files"], [ASSET_A, ASSET_B])
         self.assertEqual(review["file_count"], 2)
         self.assertEqual(review["total_bytes"], len(b"syntheticsecond tracked member"))

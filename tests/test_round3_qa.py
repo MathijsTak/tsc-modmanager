@@ -9,6 +9,8 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
+import subprocess
 import tempfile
 import types
 import unittest
@@ -328,36 +330,6 @@ class UiDomAssertionTests(unittest.TestCase):
         self.assertNotRegex(self.html, r">\s*Updates\s*<")
         self.assertNotIn("updates:['", self.js)
 
-    def test_missing_scenario_filter_and_group_table_are_present(self):
-        self.assertIn('id="missing-scenario-filter"', self.html)
-        self.assertIn('id="missing-scenario-body"', self.html)
-        self.assertIn('id="missing-scenario-empty"', self.html)
-        self.assertIn("Missing by scenario", self.html)
-        self.assertIn("renderMissingScenarios", self.js)
-        self.assertIn("missing-scenario-body", self.js)
-        self.assertIn("missingScenarioFilter", self.js)
-
-    def test_routes_rows_carry_data_act_route_and_action_accepts_non_buttons(self):
-        self.assertRegex(
-            self.js,
-            r'<tr[^>]*data-act="route"[^>]*data-id="\$\{esc\(r\.route_id\)\}"',
-        )
-        self.assertIn("action('routes-body'", self.js)
-        match = re.search(r"function action\(id, fn\)\{(.*?)\n\}", self.js, re.DOTALL)
-        self.assertIsNotNone(match)
-        body = match.group(1)
-        self.assertIn("closest('[data-act]')", body)
-        self.assertNotIn("tagName", body)
-        self.assertNotIn("closest('button", body)
-
-    def test_referenced_by_and_scopes_rendering_uses_route_names(self):
-        self.assertIn("s.route_name||s.route_id", self.js)
-        self.assertIn("`${s.route_name||s.route_id} — all scenarios (scenario unknown)`", self.js)
-        self.assertIn("esc(x.route_name)", self.js)
-        self.assertIn("scopeLabel(s)", self.js)
-        self.assertIn("missing-scenario-body", self.js)
-        self.assertIn("route_name:s.route_name||s.route_id", self.js)
-
     def test_preview_password_input_and_prompt_logic_are_present(self):
         input_match = re.search(r'<input[^>]*id="install-password"[^>]*>', self.html)
         self.assertIsNotNone(input_match)
@@ -371,6 +343,202 @@ class UiDomAssertionTests(unittest.TestCase):
             'id="key-prompt-input" type="password" autocomplete="off"', self.js
         )
         self.assertNotIn("prompt(", self.js)
+
+
+class RouteEvidenceDomTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.node = shutil.which("node")
+        if not cls.node:
+            raise unittest.SkipTest("Route evidence DOM tests require Node.js")
+        probe = subprocess.run(
+            [cls.node, "-e", "require.resolve('linkedom')"], cwd=WEB.parent,
+            capture_output=True, text=True, timeout=10,
+        )
+        if probe.returncode:
+            if "Cannot find module 'linkedom'" in probe.stderr:
+                raise unittest.SkipTest("Route evidence DOM tests require linkedom (see GUI smoke setup)")
+            raise RuntimeError(probe.stderr)
+
+    def run_dom(self, assertions):
+        # Same DOM engine as gui-smoke.cjs, but only synthetic in-memory API responses.
+        harness = r"""
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const vm = require('node:vm');
+const {document, window} = require('linkedom').parseHTML(fs.readFileSync('web/index.html', 'utf8'));
+const $ = id => document.getElementById(id);
+// LinkeDOM may not implement the select.value setter or selected state updates.
+for (const select of document.querySelectorAll('select')) {
+  Object.defineProperty(select, 'value', {
+    get: () => (select.querySelector('option[selected]') || select.options[0])?.value ?? '',
+    set: value => {
+      for (const option of select.options) option.toggleAttribute('selected', option.value === value);
+    },
+  });
+}
+const scope = (scope_type, scenario_id = '', route_id = 'a') => ({
+  route_id, route_name: route_id === 'a' ? 'Alpha & Valley' : 'Beta Valley', scope_type,
+  scenario_id, scope_name: scenario_id ? 'Scenario: Morning Express' : '',
+  aggregate: scope_type === 'aggregate',
+});
+const route = scope('route'), morning = scope('scenario', 'morning');
+const aggregate = scope('aggregate'), unknownScenario = scope('unknown_scenario');
+const asset = (name, scopes, owner = false) => ({
+  asset_path: `Assets/Test/Pack/${name}.bin`, scopes, ref_count: scopes.length,
+  owner_mod_ids: owner ? [7] : [], owner_mod_names: owner ? ['Exact Owner'] : [],
+});
+const missing = [
+  asset('target', [morning], true), asset('wrong-owner', [morning]),
+  asset('wrong-scope', [aggregate], true), asset('wrong-route', [scope('scenario', 'morning', 'b')], true),
+  asset('unknown-scenario', [unknownScenario]),
+];
+const routes = [
+  {route_id: 'a', name: route.route_name, asset_count: 3, missing_count: 1, unknown_count: 1},
+  {route_id: 'b', name: 'Beta Valley', asset_count: 0, missing_count: 0, unknown_count: 0},
+];
+const group = (kind, row) => ({kind, label: row.owner_mod_names[0], rows: [row], asset_count: 1,
+  route_count: 1, dependent_count: row.owner_mod_ids.length, owner_mod_ids: row.owner_mod_ids,
+  owner_mod_names: row.owner_mod_names});
+const asset_groups = [
+  group('owned', {...asset('owned', [], true), ...route, evidence_state: 'owned'}),
+  group('missing', {...missing[0], ...morning, evidence_state: 'missing'}),
+  group('unknown', {...asset('unknown', []), ...unknownScenario, evidence_state: 'unknown'}),
+];
+const dependent_scopes = [route, morning, aggregate].map(s => ({
+  ...s, owner_mod_ids: [7], owner_mod_names: ['Exact Owner'], asset_count: 1,
+}));
+const responses = {
+  '/api/state': {summary: {}, config: {}, activity: []}, '/api/routes': {routes},
+  '/api/routes/a': {...routes[0], asset_groups, dependent_scopes},
+  '/api/routes/b': {...routes[1], asset_groups: [], dependent_scopes: []},
+  '/api/missing': {missing},
+};
+const requests = [];
+vm.runInNewContext(fs.readFileSync('web/app.js', 'utf8'), {
+  document, Event: window.Event, setTimeout: (...args) => setTimeout(...args).unref(), clearTimeout,
+  fetch: async url => {
+    requests.push(url);
+    assert(Object.hasOwn(responses, url), `Unexpected request: ${url}`);
+    return {ok: true, json: async () => ({ok: true, ...responses[url]})};
+  },
+});
+const change = (el, value) => {
+  el.value = value;
+  assert.equal(el.value, value, `${el.id} must offer the requested option`);
+  el.dispatchEvent(new window.Event('change', {bubbles: true}));
+};
+const wait = async predicate => {
+  for (let i = 0; i < 30 && !predicate(); i++) await new Promise(resolve => setImmediate(resolve));
+  assert(predicate(), `UI did not finish loading; requests: ${requests.join(', ')}`);
+};
+const selectTab = id => document.querySelector(`[data-tab="${id}"]`).click();
+const cells = row => [...row.querySelectorAll('td')].map(cell => cell.textContent.trim());
+const assertNativeButton = (button, label) => {
+  assert.equal(button?.tagName, 'BUTTON', 'Use a native button for keyboard activation');
+  assert.equal(button.getAttribute('role') ?? 'button', 'button');
+  assert.equal(button.getAttribute('aria-label') ?? button.textContent.trim(), label);
+  assert.equal(button.disabled, false);
+  assert.notEqual(button.getAttribute('aria-disabled'), 'true');
+  assert(Number(button.getAttribute('tabindex') ?? 0) >= 0, 'Keep the button in sequential focus order');
+};
+"""
+        result = subprocess.run(
+            [self.node, "--unhandled-rejections=strict", "-e",
+             harness + "\n(async () => {\n" + assertions + "\n})();"],
+            cwd=WEB.parent, capture_output=True, text=True, timeout=15,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_route_buttons_open_evidence_and_announce_selection(self):
+        self.run_dom(r"""
+selectTab('routes');
+await wait(() => $('routes-body').querySelectorAll('tr').length === 2);
+const [alphaRow, betaRow] = $('routes-body').querySelectorAll('tr');
+const alpha = alphaRow.querySelector('button'), beta = betaRow.querySelector('button');
+assertNativeButton(alpha, 'Alpha & Valley');
+assertNativeButton(beta, 'Beta Valley'); // No saved asset evidence is still inspectable.
+alphaRow.click();
+assert(!requests.includes('/api/routes/a'), 'A non-control cell or row must not substitute for the button');
+alpha.click(); // LinkeDOM does not simulate native Enter/Space; test the resulting click path.
+await wait(() => $('route-detail').querySelector('h3')?.textContent === 'Alpha & Valley');
+assert.equal(alpha.getAttribute('aria-current'), 'true');
+assert.equal($('route-select').value, 'a');
+beta.click();
+await wait(() => $('route-detail').querySelector('h3')?.textContent === 'Beta Valley');
+assert.equal(alpha.getAttribute('aria-current'), null);
+assert.equal(beta.getAttribute('aria-current'), 'true');
+assert.equal($('route-select').value, 'b');
+assert.deepEqual(requests.filter(url => url.startsWith('/api/routes/')), ['/api/routes/a', '/api/routes/b']);
+""")
+
+    def test_missing_route_owner_and_scope_filters_compose(self):
+        self.run_dom(r"""
+const filters = ['missing-route-filter', 'missing-owner-filter', 'missing-scenario-filter'].map($);
+for (const [i, label] of ['Route', 'Tracked owner', 'Scenario / scan scope'].entries()) {
+  assert.equal(filters[i].tagName, 'SELECT');
+  assert.equal(document.querySelector(`label[for="${filters[i].id}"]`)?.textContent.trim(), label);
+  assert.equal(filters[i].disabled, true);
+}
+selectTab('missing');
+await wait(() => filters.every(filter => !filter.disabled));
+const [routeFilter, ownerFilter, scopeFilter] = filters;
+const scopeOption = label => [...scopeFilter.options].find(o => o.textContent === label)?.value;
+const rows = () => [...$('missing-body').querySelectorAll('tr')].map(row => cells(row)[0]);
+assert.deepEqual(rows(), [], 'Exact paths are opt-in');
+$('missing-details-toggle').click();
+assert.equal($('missing-details-toggle').getAttribute('aria-expanded'), 'true');
+const paths = (...names) => names.map(name => `Assets/Test/Pack/${name}.bin`);
+change(routeFilter, 'a');
+assert.deepEqual(rows(), paths('target', 'wrong-owner', 'wrong-scope', 'unknown-scenario'));
+change(ownerFilter, '7');
+assert.deepEqual(rows(), paths('target', 'wrong-scope'));
+change(scopeFilter, scopeOption('Alpha & Valley / Morning Express'));
+assert.deepEqual(rows(), paths('target'));
+const summary = [...$('missing-scenario-body').querySelectorAll('tr')];
+assert.deepEqual(summary.map(row => cells(row).slice(0, 3)), [['Morning Express', 'Alpha & Valley', '1']]);
+change(scopeFilter, scopeOption('Beta Valley / Morning Express'));
+assert.deepEqual(rows(), [], 'The same scenario ID on a different route must not match');
+assert(!$('missing-empty').classList.contains('hidden'));
+assert.equal($('missing-scenario-body').querySelectorAll('tr').length, 0);
+""")
+
+    def test_route_names_and_distinct_scan_evidence_are_rendered(self):
+        self.run_dom(r"""
+selectTab('routes');
+await wait(() => !$('route-select').disabled);
+change($('route-select'), 'a');
+await wait(() => $('route-detail').querySelector('h3')?.textContent === 'Alpha & Valley');
+const groups = [...$('route-detail').querySelectorAll('.evidence-group')];
+assert.deepEqual(groups.map(group => group.querySelector('h4').textContent.trim()),
+  ['Exact Owner Owned / verified', 'Missing assets', 'Unknown evidence']);
+assert.match($('route-detail').textContent, /1 missing · 1 unknown/);
+const dependentRows = [...$('route-detail').querySelectorAll('table tbody tr')].map(cells);
+assert.deepEqual(dependentRows.map(row => row.slice(0, 3)), [
+  ['Alpha & Valley', 'Route scan', 'Exact Owner'],
+  ['Alpha & Valley', 'Morning Express', 'Exact Owner'],
+  ['Alpha & Valley', 'All scenarios (scenario unknown)', 'Exact Owner'],
+]);
+const unknownDetails = groups[2].querySelector('button');
+assertNativeButton(unknownDetails, 'Details: Unknown evidence');
+unknownDetails.click();
+assert.equal(unknownDetails.getAttribute('aria-expanded'), 'true');
+const exact = $(unknownDetails.getAttribute('aria-controls'));
+assert.deepEqual(cells(exact.querySelector('tbody tr')).slice(0, 3),
+  ['Assets/Test/Pack/unknown.bin', 'Scenario unknown', 'Unknown evidence']);
+selectTab('missing');
+await wait(() => !$('missing-route-filter').disabled);
+$('missing-details-toggle').click();
+const missingRows = [...$('missing-body').querySelectorAll('tr')].map(cells);
+assert(missingRows.every(row => row[2] === 'Missing asset'));
+assert.deepEqual(missingRows.map(row => row.slice(3, 5)), [
+  ['Exact Owner', 'Alpha & Valley / Morning Express'],
+  ['No exact tracked owner', 'Alpha & Valley / Morning Express'],
+  ['Exact Owner', 'Alpha & Valley / All scenarios (scenario unknown)'],
+  ['Exact Owner', 'Beta Valley / Morning Express'],
+  ['No exact tracked owner', 'Alpha & Valley / Scenario unknown'],
+]);
+""")
 
 
 if __name__ == "__main__":

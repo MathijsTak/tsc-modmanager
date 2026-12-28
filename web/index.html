@@ -45,6 +45,8 @@
         <span id="scanner-pill" class="pill pill-muted">Scanner: —</span>
       </div>
     </header>
+    <p id="page-load-status" class="operation-status muted small" role="status" aria-atomic="true"></p>
+    <progress id="page-load-busy" class="operation-progress hidden" aria-label="Loading view"></progress>
 
     <section id="tab-dashboard" class="tab active">
       <div id="stat-cards" class="stat-grid"></div>
@@ -157,7 +159,11 @@
             <input id="install-password" type="password" autocomplete="off" placeholder="Vendor key / archive password — asked before analysis when the package needs one">
           </label>
         </div>
-        <p id="install-key-hint" class="muted small">Choose a stored license key or type a one-off key/password, not both. A stored key is used to open password-protected archives (ZIP/7z/RAR). For a vendor installer (EXE) that asks for a serial, the manager cannot fill it in automatically: open License keys, choose Copy and paste the key into the installer. Stored key values stay in the local backend and are never shown. After a successful preview the selected stored key is linked to the installed mod. Add keys under License keys to reuse them here.</p>
+        <div class="key-copy-row">
+          <button class="btn" id="install-copy-key" type="button" aria-describedby="install-copy-key-hint" disabled>Copy selected vendor key</button>
+          <span id="install-copy-key-hint" class="muted small">Select a stored vendor key first.</span>
+        </div>
+        <p id="install-key-hint" class="muted small">Choose a stored license key or type a one-off key/password, not both. A stored key can open password-protected archives (ZIP/7z/RAR). If a vendor installer (EXE) asks for a serial, the manager cannot fill it in automatically: copy the selected key and paste it yourself when prompted. Stored key values are never shown. Add keys under License keys to reuse them here.</p>
         <div id="install-key-error" class="banner banner-bad hidden" role="alert"></div>
         <details class="help"><summary>Advanced mapping and ZIP encoding</summary>
           <label class="field">Explicit destination prefix (optional)<input id="install-target" placeholder="Assets/Provider/Product or Content/Routes/route-id"></label>
@@ -166,6 +172,7 @@
         </details>
         <p class="muted small">Nothing is written to the game folder until you press Install. Archives are extracted to a staging area, readmes are parsed for install notes and serial-key hints, and conflicts are listed first.</p>
         <div id="install-progress" role="status" aria-atomic="true" tabindex="-1"></div>
+        <progress id="install-operation-busy" class="operation-progress hidden" aria-label="Install package operation"></progress>
       </div>
       <div id="install-plan" class="hidden"></div>
       <div id="install-result" class="hidden"></div>
@@ -199,6 +206,7 @@
             <button class="btn btn-danger" id="hub-forget" disabled>Forget token</button>
           </div>
           <div id="hub-test-result" role="status"></div>
+          <progress id="hub-connection-busy" class="operation-progress hidden" aria-label="Hub connection operation"></progress>
         </details>
       </div>
 
@@ -207,6 +215,8 @@
           <input id="hub-mods-search" type="search" placeholder="Filter remote mods by name, provider, category…" aria-label="Filter remote mods">
           <button class="btn" id="hub-mods-refresh" disabled>Refresh</button>
         </div>
+        <p id="hub-catalogue-status" class="operation-status muted small" role="status" aria-atomic="true"></p>
+        <progress id="hub-catalogue-busy" class="operation-progress hidden" aria-label="Loading the Hub catalogue"></progress>
         <div id="hub-mods-error" role="alert"></div>
         <div class="card table-card">
           <table class="data">
@@ -217,6 +227,8 @@
         </div>
 
         <div id="hub-mod-detail" class="card"><div class="empty">Select a remote mod to see its details, raw localisation text and dependency plan.</div></div>
+        <p id="hub-detail-status" class="operation-status muted small" role="status" aria-atomic="true"></p>
+        <progress id="hub-detail-busy" class="operation-progress hidden" aria-label="Loading remote mod details"></progress>
         <p id="hub-plan-status" role="status" aria-atomic="true"></p>
         <div id="hub-plan" class="hidden"></div>
         <div id="hub-install-result" class="card hidden" role="status"></div>
@@ -228,48 +240,13 @@
           <p class="muted small">Start in Installed mods. Open Details for a tracked mod and choose Upload to Hub to review only the files recorded for that mod.</p>
           <div id="hub-tracked-review" class="hidden"></div>
           <p id="hub-tracked-status" role="status" aria-atomic="true" tabindex="-1"></p>
+          <progress id="hub-tracked-busy" class="operation-progress hidden" aria-label="Tracked mod review or upload"></progress>
           <div class="btn-row">
             <button class="btn" id="hub-tracked-go-mods" type="button">Open Installed mods</button>
             <button class="btn hidden" id="hub-tracked-retry" type="button">Review again</button>
             <button class="btn hidden" id="hub-tracked-cancel" type="button">Cancel review</button>
             <button class="btn btn-primary hidden" id="hub-tracked-upload" type="button" disabled>Upload to Hub</button>
           </div>
-        </div>
-        <div class="card" aria-labelledby="hub-upload-title">
-          <div class="card-head">
-            <h2 id="hub-upload-title">Upload a local package</h2>
-            <span class="muted small">One explicit upload — nothing is uploaded automatically</span>
-          </div>
-          <label class="field" for="hub-upload-path">Local package path
-            <div class="row">
-              <input id="hub-upload-path" type="text" placeholder="C:\Mods\Route.zip">
-              <button class="btn" type="button" data-browse="file" data-target="hub-upload-path">Browse…</button>
-            </div>
-          </label>
-          <details class="hub-options" id="hub-upload-options">
-            <summary>Optional metadata, localisation and dependencies</summary>
-            <div class="hub-form-grid">
-              <label class="field" for="hub-upload-name">Name (optional)<input id="hub-upload-name" type="text" autocomplete="off"></label>
-              <label class="field" for="hub-upload-version">Version (optional)<input id="hub-upload-version" type="text" autocomplete="off"></label>
-              <label class="field" for="hub-upload-provider">Provider (optional)<input id="hub-upload-provider" type="text" autocomplete="off"></label>
-              <label class="field" for="hub-upload-product">Product (optional)<input id="hub-upload-product" type="text" autocomplete="off"></label>
-              <label class="field" for="hub-upload-category">Category (optional)<input id="hub-upload-category" type="text" autocomplete="off" placeholder="freeware or payware"></label>
-            </div>
-            <label class="field" for="hub-upload-deps">Dependencies — hub mods that must be installed first (optional)
-              <select id="hub-upload-deps" multiple size="5" aria-describedby="hub-upload-deps-hint"></select>
-            </label>
-            <p id="hub-upload-deps-hint" class="muted small">Select with Ctrl (or Cmd on macOS) for more than one; only mods in the current remote list are offered. Upload missing dependencies before this package.</p>
-            <label class="field" for="hub-upload-localised">Localisation fragment (optional)
-              <textarea id="hub-upload-localised" rows="3" placeholder="[V2.0] -> Apeldoorn -> Amersfoort -> Utrecht"></textarea>
-            </label>
-            <div id="hub-upload-parsed" class="banner" role="status">Paste a localisation fragment to preview the parsed name and version before uploading.</div>
-            <p id="hub-upload-localised-hint" class="muted small">When the fragment yields a name or version, it replaces the optional Name and Version fields above for this upload. A field the fragment leaves empty falls back to what you typed above.</p>
-          </details>
-          <div class="btn-row" style="margin-top:12px">
-            <button class="btn btn-primary" id="hub-upload-btn">Upload package</button>
-          </div>
-          <div id="hub-upload-progress" class="hidden" role="status"></div>
-          <div id="hub-upload-result" role="status"></div>
         </div>
       </section>
     </section>
@@ -288,11 +265,11 @@
           <button class="btn btn-primary" id="scan-start">Start scan</button>
         </div>
         <div id="scan-progress" class="hidden">
-          <div class="progress"><div id="scan-progress-bar"></div></div>
-          <p id="scan-progress-label" class="muted small"></p>
+          <progress id="scan-progress-bar" class="operation-progress" aria-label="RailWorks scan"></progress>
+          <p id="scan-progress-label" class="muted small" role="status" aria-atomic="true"></p>
         </div>
         <div id="scan-root-warning"></div>
-        <div id="scan-result"></div>
+        <div id="scan-result" role="status" aria-atomic="true"></div>
         <div id="scan-log-wrap" class="hidden"><pre id="scan-log" class="readme-box"></pre></div>
       </div>
       <div class="card table-card">
@@ -306,9 +283,12 @@
 
     <section id="tab-routes" class="tab">
       <div class="toolbar">
-        <input id="routes-search" type="search" placeholder="Filter routes…">
-        <button class="btn" id="routes-refresh">Refresh</button>
+        <div class="evidence-field"><label for="routes-search">Filter route list</label><input id="routes-search" type="search" placeholder="Route name or ID"></div>
+        <div class="evidence-field"><label for="route-select">Route</label><select id="route-select" disabled><option value="">Select a route</option></select></div>
+        <button class="btn" id="routes-refresh" type="button">Refresh</button>
       </div>
+      <p id="routes-load-status" class="muted small" role="status" aria-atomic="true"></p>
+      <progress id="routes-load-busy" class="operation-progress hidden" aria-label="Loading scanned routes"></progress>
       <div class="split">
         <div class="card table-card" id="routes-list-card">
           <table class="data">
@@ -317,32 +297,54 @@
           </table>
           <div id="routes-empty" class="empty hidden">No route scans yet. Use the Scanner tab, or import a TscRouteScanner state.json in Settings.</div>
         </div>
-        <div class="card" id="route-detail">
-          <div class="empty">Select a route to see its asset references, owning mods and missing dependencies.</div>
+        <div class="card evidence-card" aria-labelledby="route-detail-title">
+          <h2 id="route-detail-title">Route evidence</h2>
+          <p id="route-detail-status" class="muted small" role="status" aria-atomic="true" tabindex="-1"></p>
+          <progress id="route-detail-busy" class="operation-progress hidden" aria-label="Loading route evidence"></progress>
+          <div class="evidence-filters hidden" id="route-detail-filters">
+            <div class="evidence-field"><label for="route-owner-filter">Tracked owner</label><select id="route-owner-filter"><option value="">Any owner</option></select></div>
+            <div class="evidence-field"><label for="route-state-filter">Asset evidence state</label><select id="route-state-filter"><option value="">All states</option></select></div>
+            <div class="evidence-field"><label for="route-scenario-filter">Scenario / scan scope</label><select id="route-scenario-filter"><option value="">All scopes</option></select></div>
+          </div>
+          <div id="route-detail"><div class="empty">Select a route to see its asset evidence and dependent scopes.</div></div>
         </div>
       </div>
     </section>
 
     <section id="tab-missing" class="tab">
       <div class="toolbar">
-        <input id="missing-search" type="search" placeholder="Filter missing assets…">
-        <select id="missing-scenario-filter" style="max-width:320px"><option value="">All scenarios</option></select>
-        <button class="btn" id="missing-refresh">Refresh</button>
+        <div class="evidence-field"><label for="missing-search">Filter missing assets</label><input id="missing-search" type="search" placeholder="Asset, provider, or scope"></div>
+        <div class="evidence-field"><label for="missing-route-filter">Route</label><select id="missing-route-filter" disabled><option value="">All routes</option></select></div>
+        <div class="evidence-field"><label for="missing-owner-filter">Tracked owner</label><select id="missing-owner-filter" disabled><option value="">Any owner</option></select></div>
+        <div class="evidence-field"><label for="missing-scenario-filter">Scenario / scan scope</label><select id="missing-scenario-filter" disabled><option value="">All scopes</option></select></div>
+        <button class="btn" id="missing-refresh" type="button">Refresh</button>
       </div>
-      <div class="card table-card">
-        <div class="card-head" style="padding:14px 18px 0"><h2>Missing by scenario</h2></div>
+      <p id="missing-load-status" class="muted small" role="status" aria-atomic="true"></p>
+      <progress id="missing-load-busy" class="operation-progress hidden" aria-label="Loading missing assets"></progress>
+      <div class="card table-card hidden" id="missing-scope-card">
+        <div class="card-head" style="padding:14px 18px 0"><h2>Missing assets by scan scope</h2></div>
         <table class="data">
-          <thead><tr><th>Scenario</th><th>Route</th><th class="num">Missing assets</th><th></th></tr></thead>
+          <thead><tr><th>Scenario / scope</th><th>Route</th><th class="num">Missing assets</th><th></th></tr></thead>
           <tbody id="missing-scenario-body"></tbody>
         </table>
-        <div id="missing-scenario-empty" class="empty hidden">No scenario-level missing assets. Scan scenarios from the Scanner tab to get exact scenario attribution.</div>
+        <div id="missing-scenario-empty" class="empty hidden">No matching scan-scope information. Scan individual scenarios for exact scenario attribution.</div>
       </div>
-      <div class="card table-card">
-        <table class="data">
-          <thead><tr><th>Asset</th><th>Provider / Product</th><th>State</th><th>Route / scenario</th><th class="num">Refs</th><th></th></tr></thead>
-          <tbody id="missing-body"></tbody>
-        </table>
-        <div id="missing-empty" class="empty hidden">Nothing missing. All scanned route references resolve.</div>
+      <div class="card evidence-card hidden" id="missing-summary-card">
+        <h2>Missing assets</h2>
+        <p class="muted small">Missing means the saved reference could not be found in loose files or known .ap archives. Unknown evidence is not counted as missing; check Routes &amp; dependents for those groups.</p>
+        <p id="missing-summary" role="status" aria-atomic="true"></p>
+        <div id="missing-empty" class="empty hidden"></div>
+        <button class="btn btn-small hidden" id="missing-details-toggle" type="button" aria-expanded="false" aria-controls="missing-details">Details: exact missing paths</button>
+        <div id="missing-details" class="hidden">
+          <p id="missing-lookup-status" class="muted small" role="status" aria-atomic="true"></p>
+          <progress id="missing-lookup-busy" class="operation-progress hidden" aria-label="Checking library matches"></progress>
+          <div class="files-scroll" tabindex="0" role="region" aria-label="Exact missing asset paths">
+            <table class="data">
+              <thead><tr><th>Asset</th><th>Provider / Product</th><th>State</th><th>Tracked owners</th><th>Route / scenario</th><th class="num">Refs</th><th></th></tr></thead>
+              <tbody id="missing-body"></tbody>
+            </table>
+          </div>
+        </div>
       </div>
     </section>
 

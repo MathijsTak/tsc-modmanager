@@ -129,8 +129,11 @@ input:focus, textarea:focus, select:focus { border-color: var(--accent); }
 .root-status { display: block; margin-top: 4px; line-height: 1.4; }
 .root-status.ok { color: var(--ok); }
 .root-status.bad { color: var(--warn); }
-.progress { height: 8px; background: var(--bg); border: 1px solid var(--border); border-radius: 20px; overflow: hidden; margin: 10px 0 6px; }
-#scan-progress-bar { height: 100%; width: 0%; background: linear-gradient(90deg, var(--accent), var(--ok)); transition: width .25s ease; }
+.operation-progress { display: block; width: min(100%, 24rem); height: 10px; margin: 8px 0; accent-color: var(--accent); }
+.operation-status:empty { margin: 0; }
+.key-copy-row { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 10px; margin: 8px 0; }
+.key-copy-row .btn { white-space: normal; text-align: left; }
+.clipboard-bridge { position: fixed; inset: 0 auto auto 0; width: 1px; height: 1px; opacity: 0; pointer-events: none; }
 textarea { resize: vertical; font-family: var(--mono); font-size: 12.5px; }
 .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
 .row > input { flex: 1; min-width: 180px; }
@@ -281,28 +284,30 @@ input:focus-visible, select:focus-visible, textarea:focus-visible {
 .modal-box:focus { outline: none; }
 .modal-body .banner code { color: var(--text); }
 code { background: #1b2230; border: 1px solid var(--border); border-radius: 4px; padding: 0 4px; font-family: var(--mono); font-size: 12px; }
-.spinner {
-  display: inline-block; width: 14px; height: 14px; border: 2px solid var(--border);
-  border-top-color: var(--accent); border-radius: 50%; animation: spin .8s linear infinite;
-  vertical-align: -2px; margin-right: 6px;
-}
-@keyframes spin { to { transform: rotate(360deg); } }
-
 /* ---------- hub tab (S6-03) ---------- */
 .hub-conn-grid { display: grid; grid-template-columns: 1.4fr 1fr; gap: 0 12px; }
-.hub-form-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 0 12px; }
 .hub-options { margin-top: 12px; }
 .hub-options > summary { cursor: pointer; color: var(--accent); width: fit-content; }
 .hub-options[open] > summary { margin-bottom: 10px; }
 .hub-review-files { max-height: 14rem; overflow: auto; overflow-wrap: anywhere; }
 #hub-destination { overflow-wrap: anywhere; }
 #hub-tracked-title:focus, #hub-tracked-status:focus, .hub-review-files:focus { outline: 2px solid var(--accent); outline-offset: 3px; }
-@media (max-width: 900px) { .hub-conn-grid, .hub-form-grid { grid-template-columns: 1fr; } }
+@media (max-width: 900px) { .hub-conn-grid { grid-template-columns: 1fr; } }
 #hub-mod-detail h3 { font-size: 13px; color: var(--muted); text-transform: uppercase; letter-spacing: .5px; margin: 18px 0 8px; }
 .chip-row { display: flex; flex-wrap: wrap; gap: 6px; margin: 6px 0; }
-#hub-upload-deps { min-height: 112px; }
-#hub-upload-deps option { padding: 3px 6px; }
-#hub-upload-progress, #hub-install-progress { margin-top: 10px; }
-#hub-upload-progress .spinner, #hub-install-progress .spinner { margin-right: 8px; }
 #hub-install-result table.data { margin-top: 4px; }
-.hub-parsed-line { display: inline-block; margin-right: 6px; }
+
+/* ---------- route and missing asset evidence ---------- */
+#tab-routes > .toolbar, #tab-missing > .toolbar { flex-wrap: wrap; align-items: end; }
+.evidence-filters { display: flex; flex-wrap: wrap; align-items: end; gap: 10px; margin: 12px 0; }
+.evidence-field { display: grid; gap: 4px; min-width: 0; max-width: min(22rem, 100%); }
+.evidence-field label { color: var(--muted); font-size: 12px; }
+.evidence-field select, .evidence-field input { min-width: 0; max-width: 100%; width: 100%; }
+.evidence-card { min-width: 0; }
+.evidence-card h3, .evidence-card h4 { margin: 12px 0 4px; overflow-wrap: anywhere; }
+.evidence-card p:empty, #routes-load-status:empty, #missing-load-status:empty { margin: 0; }
+.evidence-group { border-top: 1px solid var(--border); padding: 4px 0 12px; }
+.evidence-group p { margin: 5px 0; overflow-wrap: anywhere; }
+.evidence-group .btn, .evidence-exact, #missing-details { margin-top: 8px; }
+.evidence-exact .mono, #missing-body .mono { overflow-wrap: anywhere; }
+button.route-cell { white-space: normal; text-align: left; }

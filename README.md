@@ -6,6 +6,34 @@ files, and check saved route and scenario references. An optional central hub
 (Docker) can hold a shared package library on a NAS; the local manager remains
 the only thing that installs into RailWorks.
 
+**Sprint 8 candidate (`0.8.0`) — not released yet.** Wait until the release
+gates pass and the matching artifacts are published before using the pull-only
+Hub deployment instructions below.
+
+## Manager downloads
+
+- **Windows x64 — `TSC-ModManager-0.8.0-windows-x64.zip`:** The candidate
+  bundles the unmodified `7z.exe` and adjacent `7z.dll` from the official
+  7-Zip 26.06 release under `vendor/7zip/windows-x64/`. Both files are pinned
+  by SHA-256 and neither has an Authenticode signature. Keep the pair together
+  when extracting the ZIP. Extract into a directory you trust that other users
+  cannot write to, and keep the app directory trusted. Native Windows runtime
+  testing is still pending.
+- **Source — `TSC-ModManager-0.8.0.zip`:** The default build is binary-free.
+  For local RAR preview from source or on other operating systems, provide a
+  full 7-Zip CLI (`7z` or `7zz`) with RAR and RAR5 support. If it isn't found
+  automatically, point **Settings** at the executable.
+
+Neither build downloads 7-Zip at runtime.
+
+The corresponding source for **both** bundled 7-Zip files is
+`7z2606-src.tar.xz`, a separate attachment to be published alongside the
+Windows x64 ZIP, not inside it. The ZIP includes `vendor/7zip/NOTICE.txt`,
+`vendor/7zip/windows-x64/License.txt`, `vendor/7zip/LGPL-2.1.txt`, and
+`vendor/7zip/unRarLicense.txt`. The candidate CI artifact
+`release-0.8.0-<commit>` stages the Windows ZIP and source attachment together;
+it is not a published release.
+
 ## Quick start
 
 1. Install **Python 3.11 or newer** (needed for legacy ZIP filename encoding).
@@ -30,16 +58,17 @@ the only thing that installs into RailWorks.
 
 The app accepts folders and ZIP-compatible **`.zip`, `.rwp`, `.rpk`, and
 `.rdp`** packages. Starting with **0.7.0**, local `.rar` preview requires a
-full 7-Zip CLI (`7z` or `7zz`); standalone `7za` is not sufficient and split
-(multi-volume) RARs are unsupported. For split RARs, `.7z`, non-ZIP variants
-and other unsupported containers, follow the vendor's unpacking instructions
-outside the manager, then point it at the extracted folder. For a native RWP
-that cannot be previewed, use RailWorks Utilities as directed by the vendor.
-If a 7-Zip path is configured,
-EXE installers are first inspected with 7-Zip (and a vendor key/password prompt
-appears when the package is protected); without 7-Zip they launch in
-run-and-capture mode. For an unknown `.rdp` variant, confirm the extension or
-provide a non-sensitive sample before assuming support. Unpack multiple nested
+full 7-Zip CLI (`7z` or `7zz`), bundled in the Windows x64 candidate or
+provided separately as described above. Standalone `7za` is not sufficient.
+For split (multi-volume) RARs, `.7z`, non-ZIP variants and other unsupported
+containers, follow the vendor's unpacking instructions outside the manager,
+then point it at the extracted folder. For a native RWP that cannot be
+previewed, use RailWorks Utilities as directed by the vendor.
+When a compatible 7-Zip CLI is available, the manager first tries to inspect
+EXE installers without running them. If the vendor program must run, the
+preview requires you to confirm **Run trusted installer** on Windows. For an
+unknown `.rdp` variant, confirm the extension or provide a non-sensitive
+sample before assuming support. Unpack multiple nested
 packages separately and preview them one at a time.
 
 ## Fresh Start
@@ -204,27 +233,37 @@ needed.
   Select routes, choose whether to include scenarios, and press **Start
   scan**; progress and warnings appear in the tab. The older **Settings →
   Import scanner state** path still accepts TscRouteScanner's `state.json`
-  (normally `%LOCALAPPDATA%\TscRouteScanner\state.json`). **Routes & dependents** and **Missing
-  assets** check direct recorded references against loose files and entries in
-  `.ap` asset archives. Missing assets are grouped **by scenario** with route
-  and scenario names; the filter shows only the assets missing from a chosen
-  scenario. Library search suggests candidates, not fixes; no missing
-  references found is not a guarantee that a route will run. Route rows are
-  clickable to open their dependents; missing-asset references show route and
-  scenario names when known, otherwise the route ID.
+  (normally `%LOCALAPPDATA%\TscRouteScanner\state.json`).
+- **Routes & dependents:** Select a route to see grouped summaries with asset,
+  route and dependent-scope counts. Filter by **Tracked owner**, **Asset evidence
+  state** or **Scenario / scan scope**, then expand a group to see exact paths
+  and match evidence. **Owned / verified** means a present asset has one exact
+  active tracked owner. **Ambiguous ownership** shows multiple exact owners;
+  **Unmanaged files** are present but have no exact tracked owner. Dependent
+  scopes show which route or scenario scans reference assets with exact tracked
+  owners, even if an asset is now missing. An all-scenarios scan does not identify
+  individual scenarios. Older scans may lack grouped evidence; rescan for it.
+- **Missing assets:** A missing reference was not found in loose files or known
+  `.ap` archives. **Unknown evidence** is separate and is not counted as missing.
+  The view starts with counts by scan scope; use **Show assets** for a scope or
+  **Details: exact missing paths**, and combine route, owner, scope and search
+  filters. Library matches are suggestions, not ownership or fixes. A scan
+  without missing references does not guarantee a route will run.
+- **Activity indicators:** Package previews, scans, and Hub loads, plans,
+  installs and tracked uploads show status text that assistive technology can
+  announce. An activity bar without a count means the total is unknown; scans
+  show completed steps out of the total when it is available. Wait for the
+  result message rather than treating a busy indicator as success.
 - **Updates:** The manifest **Updates** tab is hidden for now while that
   feature is reworked. The **Update** button on an installed mod still opens
   the install preview with `update_mod_id`, so you can point it at a local
   replacement package and review withdrawn files before applying. No remote
   download or vendor-update reconciliation is performed.
-- **License keys:** Add or import keys under **License keys** and use **Copy**
-  (or **Copy linked key** in a mod's Details) to paste into a vendor installer
-  yourself. A stored key selected in the install form, or a one-off key typed
-  there, is used to open a password-protected ZIP or EXE payload when the
-  analyzer reads the package; it is not written to the plan. The manager
-  cannot auto-fill a vendor GUI installer's serial field, so paste that key
-  manually. Keys in the local database are plaintext; keep it out of
-  shared/synced folders and avoid exposing the clipboard or key files.
+- **License keys:** Add or import keys under **License keys**. For a vendor
+  installer serial, use **Copy selected vendor key** in **Install package**
+  before starting the installer, then paste it yourself when prompted. This
+  differs from supplying an archive password during analysis. See
+  [Stored license keys in the install flow](#stored-license-keys-in-the-install-flow).
 - **Diagnostics (0.7.0):** Open **Activity → Diagnostics → Download
   diagnostic log** to save a local copy of recent diagnostic events. It runs
   only when clicked and does not upload to the Hub or send telemetry.
@@ -234,14 +273,16 @@ needed.
 The optional central hub is a separate Python service with its **own**
 SQLite database and package directory. The hub never opens,
 migrates or changes the manager database, and the manager never opens the hub
-database. The hub only lists packages and previews dependency plans in its
-browser UI; uploads and installs go through the local manager.
+database. The NAS browser page is read-only: it lists packages and previews
+dependency plans. Start publishing from **Installed mods** and installing from
+**Hub → Browse / Install** in the local manager.
 
 ### Install a pull-only Custom App
 
 Use the [TrueNAS/HexOS runbook and paste-ready YAML](hub/README.md#deploy-on-truenashexos).
-It targets `ghcr.io/mathijstak/tscmod-hub:0.7.0`, which is **not available
-before the matching 0.7.0 release is published**. After release, go to
+It targets `ghcr.io/mathijstak/tscmod-hub:0.8.0` for the **unreleased Sprint 8
+candidate**. Do not pull the tag until the release gates pass and the image
+is published. After publication, go to
 **Apps → Discover Apps → ⋮ → Install via YAML** in TrueNAS (labels vary by
 version). HexOS users can use the underlying TrueNAS UI: the Hub appears as
 an installed Custom App, not in the curated HexOS app catalog.
@@ -267,10 +308,9 @@ an installed Custom App, not in the curated HexOS app catalog.
    `/api/health` without a token should give `401`. The root URL serves the
    public sign-in page. Enter the token there to verify the mod list loads.
 
-Alternatively, use the [same YAML with Docker Compose](hub/README.md#docker-compose-alternative-pull-only),
-without cloning the repository or building an image. If you already have
-the repository, its `docker-compose.yml` also pulls the pinned release image;
-see the runbook for its `.env` settings.
+After publication, you can also use the [same YAML with Docker Compose](hub/README.md#docker-compose-alternative-pull-only),
+without cloning the repository or building an image. The repository's
+`docker-compose.yml` pins the same image; see the runbook for its `.env` settings.
 
 ### Data, backup and restore
 
@@ -325,8 +365,11 @@ visible. Upload and install are deliberately not possible in the hub UI.
 
 The browser UI is read-only. The HTTP API is not: it exposes the read
 endpoints below plus metadata/package upload for the manager, but no delete or
-edit endpoint. API v1 (all `/api/*` require the bearer token; a numeric id or
-slug identifies a mod):
+edit endpoint. Tracked publishing uses the same v1 NAS protocol: it reserves
+metadata, then uploads the generated ZIP as package bytes. The Hub API still
+accepts the existing package formats for compatible API clients; this is not
+a local-package upload option in the manager. All `/api/*` require the bearer
+token; a numeric id or slug identifies a mod:
 
 | Method and path | Behaviour |
 |---|---|
@@ -352,12 +395,9 @@ name/version; the detail record keeps the parsed fields and raw text.
 
 ### Client Hub tab: connect, upload, plan, install
 
-Starting with **0.7.0**, the local manager's **Hub → Browse / Install** view
-lists packages, previews dependency plans and installs them. **Publish**
-is the separate upload view: choose a local package file, or start from a
-tracked installed mod as described below. Optional metadata, localisation
-and dependency fields are collapsed by default. The NAS web page remains
-read-only; use the local manager to upload or install.
+The local manager's **Hub → Browse / Install** view lists ready packages,
+previews dependency plans and installs them. **Hub → Publish** shows the
+review started from a tracked installed mod. It has no ZIP or EXE picker.
 
 1. In the local manager, open **Hub → Connection settings**, enter the URL (for example
    `http://truenas.local:8088`) and the token, then **Save**. **Test
@@ -365,26 +405,13 @@ read-only; use the local manager to upload or install.
    manager database; leave the field blank on later saves to keep it, or use
    **Forget token** to clear it. The page only shows whether a token is
    stored, never its value.
-2. In **Publish → Upload a local package**, select a local file (not a link)
-   with an allowed extension. Optionally set name/version/provider/product/category,
-   choose dependency mods from the current remote list, and paste a
-   localisation fragment. The fragment is parsed as you type; its name and
-   version are shown before upload. A non-empty parsed name or version from
-   the fragment overrides the explicit Name/Version fields; the explicit
-   values are used only where the fragment yields nothing. Upload computes
-   SHA-256 locally and sends metadata followed by the package; a duplicate
-   checksum is refused with `409`.
-3. **Upload dependencies first.** Dependencies are explicit hub mod slugs
-   chosen in the upload form, not discovered from package contents. A package
-   may name a dependency that is not on the hub; it can still be uploaded, but
-   its plan reports the dependency as missing and it is not installable until
-   that package (and its own dependencies) is uploaded. Cycles are reported by
-   slug.
-4. In **Browse / Install**, select a remote mod and press **Preview dependency
-   plan**. The plan lists dependencies first and the selected mod last,
-   without duplicates, with size and
-   an "already installed" mark when a local mod has the same source SHA-256.
-5. **Install with dependencies** checks the plan, downloads every planned
+2. In **Browse / Install**, select a remote mod and press **Preview dependency
+   plan**. The plan lists dependencies first and the selected mod last without
+   duplicates, and marks packages whose source SHA-256 matches a local install.
+   Plans use explicit Hub dependency metadata, not matches from route scans.
+   Missing dependencies or cycles block install. The tracked publishing review
+   does not add dependency links.
+3. **Install with dependencies** checks the plan, downloads every planned
    package to a private temp directory, verifies each size and SHA-256, then
    runs the normal installer preview and commit in order. Packages whose
    SHA-256 already matches an installed mod are skipped. It stops at the first
@@ -393,48 +420,57 @@ read-only; use the local manager to upload or install.
    is in flight). The temp directory is removed afterwards. There is no cloud
    sync and no automatic upload of local mods.
 
-### Publish a tracked installed mod (0.7.0)
+### Publish a tracked installed mod
 
 1. In the local manager, open **Installed mods → Details → Upload to Hub**
    for a tracked mod. This opens a review; it sends no files.
-2. Check the selected mod, the current Hub destination and the tracked file
-   list, count and total size. Other users with access to that Hub may be
-   able to download the package. Confirm you have permission to redistribute
-   the files, then separately choose **Upload to Hub** to send them. Choose
-   **Cancel review** to send nothing. If the destination changes or the
-   review goes stale, choose **Review again**.
-3. The manager makes a temporary ZIP from only the mod's active tracked
-   files. It does not scan folders, include untracked files or reuse the
-   original archive or vendor EXE. It refuses the whole upload before
-   sending anything if the manifest is incomplete, a tracked file is
-   missing or no longer matches its recorded size and checksum, or a path
-   is unsafe (including symlinks and junctions). This prevents publishing
-   an incomplete or different package; the local install is unchanged.
+2. Check the mod name/version, full Hub destination URL, tracked paths, full
+   file count and total size. The destination is the full normalized
+   credential-free URL, including any deployment path. Large lists are shown
+   in bounded pages; view all files (**Show next files**) before consenting,
+   because the upload includes all verified tracked files. Anyone with Hub
+   access may be able to download the package. Choose **Cancel review** to
+   send nothing. To publish, confirm
+   you have permission to redistribute the files, then separately choose
+   **Upload to Hub**. A changed destination or manifest, or an expired review,
+   requires **Review again** and fresh consent.
+3. Before contacting the Hub to publish, the manager rechecks the manifest
+   and creates a private temporary ZIP from only those active tracked files.
+   It refuses incomplete records, missing files, files that no longer match
+   their recorded size or SHA-256, and unsafe paths such as symlinks and
+   junctions. Untracked files, the original archive or installer, and the
+   manager's stored keys are not included. The temporary
+   ZIP is cleaned up and the local install is unchanged. If the result is
+   uncertain, check the Hub listing before trying again; there is no automatic
+   retry.
 
 ### Localisation parsing
 
-The upload preview and `POST /api/localisation/parse` use the same pure parser
+Route names and `POST /api/localisation/parse` use the same parser
 (`tscmod/localisation.py`). It accepts a single display string, a mapping
 `{"en": "...", "nl": "..."}`, a list of `{language, text}` records, or a
 pasted `cUserLocalisedString`-style block with `en = "..."` lines, an
 optional header and braces, `#` or `//` comments and quoted values. It never
 raises for empty, non-string or malformed input.
 
-English is preferred: exact `en`, then `en-*` (case-insensitive, first in
-input order), then `english`; if no English value exists, the first non-empty
-language in input order is used and `fallback_used` is true. Whitespace-only
-values are ignored. The result has `raw`, `english`, `language_used`,
+An explicit, usable route-name field takes precedence. Otherwise the first
+usable value wins in this order: `en`, `en-*` (case-insensitive, first in
+input order), `english`, then other languages in input order. Non-English
+names are preserved, not translated, and set `fallback_used` when chosen as
+a language fallback. The result has `raw`, `english`, `language_used`,
 `fallback_used`, `name`, `version`, `version_raw` and `segments`.
 
 Name/version rules:
 
 - a leading bracketed version `[V2.0]`, `[v2.0]`, `[V 2.0]`,
   `[Version 2.0]` or `[2.0]`, optionally followed by `->`;
-- otherwise a trailing standalone `V2.0`, `v2.0` or `Version 2.0`;
+- a trailing bracketed version or a trailing standalone `V2.0`, `v2.0` or
+  `Version 2.0`;
 - `version` is the numeric part (`2.0`); `version_raw` keeps what was written
   (`V2.0`, `v1.2.3`, `Version 2.0`);
-- `name` is the remaining text with leading/trailing `->` removed; chains are
-  joined with ` -> ` and returned in `segments`; apostrophes are preserved;
+- `name` contains only the route text, not the version. Usable chain segments
+  are joined with ` -> ` and returned in `segments`; apostrophes are preserved.
+  Empty or unusable text, including malformed separators, yields no name;
 - a bare `2.0`, a year such as `2024`, `Village`, or a `V2` inside a word is
   not a version. A version-only string returns an empty name.
 
@@ -458,27 +494,23 @@ stored-key list plus **Type a new key/password**; it retries the preview once,
 and a stored key stays selected so commit links the installed mod to that key.
 Cancel sends no request.
 
-The stored value is resolved in the local backend and passed only to the
-installer as its internal password. It is not written to the plan, response,
-warnings, activity log or UI; the only key-related field in the response is
-the numeric `key_id`. A one-off typed key is used for that preview and is not
-saved. **License keys** itself never returns key values; **Copy** there (and
-**Copy linked key** in a mod's Details) puts a key on the clipboard for you to
-paste into a vendor installer.
+- **Archive password:** Analysis uses the stored key or one-off value locally
+  to open the protected archive or unpack an EXE payload it can inspect. You
+  do not need to copy an archive password to the clipboard for this. A one-off
+  value is used for the preview and is not saved.
+- **Vendor installer serial:** In **Install package**, select a stored key
+  and press **Copy selected vendor key** before starting the installer. If
+  the preview requires the vendor EXE, its **Existing local key** selector and
+  copy button are available before **Run trusted installer**. The copy button
+  is disabled until you select a stored key. Paste the serial into the vendor's
+  prompt yourself. Selecting a key, previewing, advancing the queue and
+  starting the installer do not copy or paste anything. Choose a key separately
+  for each queued package.
 
-Two cases:
-
-- **Password-protected archive or extracted payload:** the installer reads it
-  with the stored key (or one-off value) during preview; the committed files
-  come from that preview and no value is displayed. This covers a protected
-  ZIP and an EXE payload unpacked with 7-Zip.
-- **Vendor GUI installer (EXE):** the manager launches the vendor program but
-  cannot auto-fill its serial/password field. Use **License keys → Copy** (or
-  **Copy linked key**) and paste the key into the vendor window yourself.
-  Where the platform supports it, the manager may copy the linked key to the
-  clipboard when it launches the installer; that is only a clipboard
-  convenience, not auto-fill, so paste it manually. Keys in the local database
-  are plaintext; keep the data directory out of shared or synced folders.
+Key values are not displayed by the manager, logged, bundled in tracked ZIPs,
+or uploaded to the Hub. Copy uses the local key store and writes to your
+clipboard only when requested. Keys are plaintext in the local database;
+keep the data directory out of shared or synced folders.
 
 The `/api/hub/install` endpoint also accepts `overrides` with `key_id` or
 `password` for the selected mod and resolves a stored key server-side. The
@@ -542,20 +574,24 @@ its database local even when testing an SMB/NAS path.
   returns `200` and `{"ok": true}`, and unauthenticated `/api/health` returns
   `401`. Verify `hub.db` and `packages/` are on the dataset and survive a
   container restart and host reboot. Test backup and restore separately.
-- [ ] From a Windows manager, save the hub URL/token, test the connection and
-  upload a synthetic dependency package and a synthetic route package with
-  the dependency selected. Confirm the remote list shows the parsed names and
-  versions, the plan puts the dependency first, and **Install with
-  dependencies** installs both; a second run must skip the already-installed
-  dependency. Check that the token and any key value never appear in the UI,
-  page DOM, activity log or error text.
+- [ ] From a Windows manager, save the Hub URL/token, test the connection and
+  publish a tracked synthetic mod from **Installed mods → Details → Upload to
+  Hub**. Confirm cancel sends nothing and publishing needs redistribution
+  consent and a separate upload action. Verify the ZIP contains only active
+  tracked files. For dependency planning separately, use a disposable Hub
+  fixture with explicit dependency metadata. Confirm the plan orders the
+  dependency first, **Install with dependencies** installs both, and a second
+  run skips installed packages. Check that the token and any key value do not
+  appear in the manager's UI, page DOM, activity log or error text.
 - [ ] Preview a password-protected synthetic ZIP or EXE payload with a stored
   key in the install form and again through the key prompt; confirm the stored
   key opens the package, the preview and commit succeed, and no key value is
-  displayed or logged. For a vendor GUI EXE, confirm the manager cannot fill
-  the vendor's serial field and that **License keys → Copy** supplies it for
-  manual pasting. Confirm choosing both a stored key and a one-off value is
-  blocked before analysis.
+  displayed or logged. With an approved harmless run-required test fixture,
+  confirm that **Copy selected vendor key** is disabled without a selection
+  and copies only the deliberately selected dummy key before launch. Check
+  that selection, analysis, launch and queue advancement do not copy or paste
+  and that the next package has no inherited selection. Confirm choosing both
+  a stored key and a one-off value is blocked before analysis.
 - [ ] Put the hub behind a TLS reverse proxy or VPN, confirm plain HTTP is not
   exposed beyond the trusted network, and check that proxy access logs do not
   contain the bearer token. This is a deployment check, not something the hub
@@ -594,10 +630,10 @@ its database local even when testing an SMB/NAS path.
   backup and byte-for-byte restoration on uninstall. Confirm newly installed
   files go to trash, manually edited files are kept, and identical adopted
   library files remain untouched on uninstall.
-- [ ] In **Scanner**, scan a real route and confirm `serz.exe` is found and
-  progress completes. Check a loose reference, an `.ap` member, and a truly
-  missing file. Importing a synthetic scanner state twice must also stay
-  duplicate-free.
+- [ ] In **Scanner**, scan a disposable route fixture and confirm `serz.exe`
+  is found and progress completes. Check a loose reference, an `.ap` member,
+  and a truly missing file. Importing a synthetic scanner state twice must
+  also stay duplicate-free.
   In **License keys**, import or add and copy a dummy key. Check a local update
   manifest; a wrong checksum must be rejected. Preview the matching archive,
   apply it and verify the new version and expected file changes.

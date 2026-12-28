@@ -1,4 +1,4 @@
-name: Check Hub and ZIP; publish tagged Hub image
+name: Check Hub and Windows bundle; publish tagged Hub image
 
 on:
   pull_request:
@@ -27,7 +27,7 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Check revision and build matching ZIP
+      - name: Check revision and build matching Windows x64 ZIP and source attachment
         id: source
         shell: bash
         run: |
@@ -35,19 +35,28 @@ jobs:
           test "$commit" = "$(git rev-parse "$GITHUB_SHA^{commit}")"
           source_dir="$RUNNER_TEMP/release-source"
           bundle="$RUNNER_TEMP/release-bundle"
+          stage_parent=$(mktemp -d "$RUNNER_TEMP/7zip-inputs.XXXXXXXX")
+          trap 'rm -rf -- "$stage_parent"' EXIT
+          stage="$stage_parent/stage"
           mkdir -p "$source_dir" "$bundle"
           git archive "$commit" | tar -x -C "$source_dir"
           cd "$source_dir"
 
           metadata=$(python3 tools/make_release.py --check)
           version=$(jq -er '.version' <<< "$metadata")
+          app_version=$(python3 -c 'from tools.make_release import source_version; print(source_version("tscmod/server.py", "APP_VERSION"))')
+          test "$app_version" = "$version"
           if [[ "$GITHUB_EVENT_NAME" == push ]]; then
             test "$GITHUB_REF_TYPE" = tag
             test "$GITHUB_REF" = "refs/tags/v$version"
             test "$commit" = "$(git -C "$GITHUB_WORKSPACE" rev-parse "$GITHUB_REF^{commit}")"
           fi
-          python3 tools/make_release.py --expected-version "$version" --git-commit "$commit" --output-dir "$bundle"
-          test -f "$bundle/TSC-ModManager-$version.zip"
+          python3 tools/prepare_7zip_bundle.py --stage-dir "$stage"
+          python3 tools/make_release.py --check --expected-version "$version" --windows-7zip-stage "$stage"
+          python3 tools/make_release.py --expected-version "$version" --git-commit "$commit" \
+            --windows-7zip-stage "$stage" --output-dir "$bundle"
+          test -f "$bundle/TSC-ModManager-$version-windows-x64.zip"
+          test -f "$bundle/7z2606-src.tar.xz"
           printf 'version=%s\ncommit=%s\n' "$version" "$commit" >> "$GITHUB_OUTPUT"
 
       - name: Build candidate Hub image
@@ -186,10 +195,12 @@ jobs:
                   docker("volume", "rm", volume)
           PY
 
-      - name: Record ZIP evidence
+      - name: Record ZIP and corresponding-source evidence
         shell: bash
         run: |
           jq -r '"ZIP: `\(.archive)` | commit: `\(.git_commit)` | build ID: `\(.build_id)` | SHA-256: `\(.archive_sha256)`"' \
+            "$RUNNER_TEMP/release-bundle/RELEASE.json" >> "$GITHUB_STEP_SUMMARY"
+          jq -r '"Corresponding 7-Zip source (attach beside ZIP when publishing): `\(.source_attachment.filename)` | SHA-256: `\(.source_attachment.sha256)`"' \
             "$RUNNER_TEMP/release-bundle/RELEASE.json" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Save the tested image for the tag publish job
@@ -199,11 +210,21 @@ jobs:
           VERSION: ${{ steps.source.outputs.version }}
         run: docker image save --output "$RUNNER_TEMP/release-bundle/hub-image.tar" "$HUB_IMAGE:$VERSION"
 
+      # pull_request and workflow_dispatch runs validate the candidate only on
+      # the runner. Real redistributable inputs are uploaded for the tag-only
+      # publish job, so artifact access is limited to repository readers and
+      # only the release tag matching the verified version can create them.
       - name: Stage matched release inputs
+        if: github.event_name == 'push' && github.ref_type == 'tag' && github.ref == format('refs/tags/v{0}', steps.source.outputs.version)
         uses: actions/upload-artifact@v4
         with:
           name: release-${{ steps.source.outputs.version }}-${{ steps.source.outputs.commit }}
-          path: ${{ runner.temp }}/release-bundle/
+          path: |
+            ${{ runner.temp }}/release-bundle/TSC-ModManager-${{ steps.source.outputs.version }}-windows-x64.zip
+            ${{ runner.temp }}/release-bundle/7z2606-src.tar.xz
+            ${{ runner.temp }}/release-bundle/RELEASE.json
+            ${{ runner.temp }}/release-bundle/MANIFEST.sha256
+            ${{ runner.temp }}/release-bundle/hub-image.tar
           if-no-files-found: error
 
   publish:
@@ -223,15 +244,22 @@ jobs:
           name: release-${{ needs.candidate.outputs.version }}-${{ needs.candidate.outputs.commit }}
           path: ${{ runner.temp }}/release-bundle/
 
-      - name: Verify ZIP and tested image agree before registry login
+      - name: Verify ZIP, corresponding source and tested image before registry login
         shell: bash
         run: |
           cd "$RUNNER_TEMP/release-bundle"
           test "$GITHUB_REF" = "refs/tags/v$VERSION"
-          zip="TSC-ModManager-$VERSION.zip"
+          zip="TSC-ModManager-$VERSION-windows-x64.zip"
+          source="7z2606-src.tar.xz"
+          source_sha="a4e374c8f864f51df48c2cfd0e1413ec3b2ea030deae852d6a655402ebb61ac4"
           jq -e --arg version "$VERSION" --arg commit "$COMMIT" --arg zip "$zip" \
-            '.version == $version and .git_commit == $commit and .archive == $zip' RELEASE.json > /dev/null
+            --arg source "$source" --arg source_sha "$source_sha" \
+            '.version == $version and .git_commit == $commit and .archive == $zip and .target == "windows-x64"
+             and .source_attachment.filename == $source and .source_attachment.size == 1567328
+             and .source_attachment.sha256 == $source_sha' RELEASE.json > /dev/null
           test "$(sha256sum "$zip" | cut -d ' ' -f 1)" = "$(jq -er '.archive_sha256' RELEASE.json)"
+          test "$(wc -c < "$source")" -eq 1567328
+          test "$(sha256sum "$source" | cut -d ' ' -f 1)" = "$source_sha"
           docker image load --input hub-image.tar
           test "$(docker image inspect --format '{{ index .Config.Labels "org.opencontainers.image.version" }}' "$HUB_IMAGE:$VERSION")" = "$VERSION"
           test "$(docker image inspect --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}' "$HUB_IMAGE:$VERSION")" = "$COMMIT"

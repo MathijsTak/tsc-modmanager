@@ -383,7 +383,7 @@ class HubServerQATests(unittest.TestCase):
         self.assertIn("error", duplicate)
 
         health, _ = self.json_request("GET", "/api/health")
-        self.assertEqual(health["version"], "0.7.0")
+        self.assertEqual(health["version"], "0.8.0")
         self.assertEqual((health["mods"], health["packages"]), (1, 1))
         self.assertNotIn(str(self.data_dir), json.dumps(health))
 
@@ -754,10 +754,15 @@ class LocalApiQACase(unittest.TestCase):
         self.assertEqual(response.status, status, (payload, raw[:500]))
         return payload
 
-    def upload_local(self, path: Path, *, extra=None, status=200):
-        body = {"path": str(path)}
-        body.update(extra or {})
-        return self.local("POST", "/api/hub/upload", body, status=status)
+    def seed_hub_package(self, path: Path, *, extra=None):
+        # Install QA models packages already published by another client via
+        # the standalone Hub API, not an arbitrary-file Manager upload.
+        data = path.read_bytes()
+        reserved = self.hub_json("POST", "/api/mods", {
+            "filename": path.name, "size": len(data), "sha256": sha256(data),
+            **(extra or {}),
+        }, status=201)
+        return self.hub_json("PUT", reserved["upload_url"], data)
 
 
 class HubProxyAndUploadQATests(LocalApiQACase):
@@ -785,7 +790,7 @@ class HubProxyAndUploadQATests(LocalApiQACase):
         self.configure_hub().get("ok")
         health = self.local("POST", "/api/hub/test")
         self.assertIs(health["ok"], True)
-        self.assertEqual(health["version"], "0.7.0")
+        self.assertEqual(health["version"], "0.8.0")
 
         self.local("POST", "/api/settings", {"hub_token": WRONG_TOKEN})
         body, output = self.local_quiet("POST", "/api/hub/test", status=401)
@@ -805,45 +810,53 @@ class HubProxyAndUploadQATests(LocalApiQACase):
         body, output = self.local_quiet("GET", "/api/hub/mods", status=502)
         self.assertNotIn(HUB_TOKEN, output)
 
-    def test_upload_retries_an_existing_reserved_reservation(self):
+    def test_tracked_upload_reuses_reservation_only_after_new_review(self):
         self.configure_hub()
         package = write_zip(
             self.root / "Uploads" / "Retry Reservation.zip",
             {"Assets/QA/Retry/a.bin": b"retry reservation"},
         )
-        data = package.read_bytes()
-        reserved = self.hub_json("POST", "/api/mods", {
-            "filename": package.name,
-            "size": len(data),
-            "sha256": sha256(data),
-            "name": "Retry Reservation",
-            "version": "1.0",
-            "dependencies": [],
-        }, status=201)
-        detail = self.hub_json("GET", f"/api/mods/{reserved['id']}")
-        self.assertEqual(detail["state"], "reserved")
+        plan = self.local("POST", "/api/install/preview", {"source": str(package)})["plan"]
+        mod_id = self.local("POST", "/api/install/commit", {"token": plan["token"]})["result"]["mod_id"]
 
-        response = self.upload_local(package)
-        self.assertEqual(response["mod"]["id"], reserved["id"])
+        def review():
+            return self.local("POST", "/api/hub/upload/tracked/preview", {"mod_id": mod_id})["review"]
+
+        def confirm(item, status=200):
+            return self.local("POST", "/api/hub/upload/tracked", {
+                "review_id": item["review_id"], "confirm_rights": True,
+            }, status=status)
+
+        first = review()
+        with patch.object(hub_mod.HubClient, "upload_package", side_effect=hub_mod.HubError("private upload error")) as put:
+            failure = confirm(first, status=502)
+            self.assertNotIn("private upload error", failure["error"])
+            put.assert_called_once()
+            reserved_id, staged = put.call_args.args
+        self.assertFalse(staged.parent.exists())
+        self.assertEqual(self.hub_json("GET", f"/api/mods/{reserved_id}")["state"], "reserved")
+        confirm(first, status=409)
+
+        response = confirm(review())
+        self.assertEqual(response["mod"]["id"], reserved_id)
         self.assertEqual(response["mod"]["state"], "ready")
-        remote = self.local("GET", "/api/hub/mods")["mods"]
-        self.assertEqual([item["id"] for item in remote], [reserved["id"]])
-        self.assertEqual(remote[0]["state"], "ready")
+        confirm(review(), status=409)
+        self.assertEqual([(item["id"], item["state"]) for item in self.local("GET", "/api/hub/mods")["mods"]],
+                         [(reserved_id, "ready")])
 
-    def test_upload_parses_localisation_and_lists_remote_mod(self):
+    def test_manager_lists_package_published_with_localisation_through_hub_api(self):
         self.configure_hub()
         package = write_zip(
             self.root / "Uploads" / "Localised Route.zip",
             {"Assets/QA/Localised/route.bin": b"localised route"},
         )
-        response = self.upload_local(package, extra={
+        mod = self.seed_hub_package(package, extra={
             "name": "Ignored explicit name",
             "version": "9.9",
             "provider": "QA",
             "category": "freeware",
             "localised": "[V2.0] -> Apeldoorn -> Amersfoort -> Utrecht",
-        })
-        mod = response["mod"]
+        })["mod"]
         self.assertEqual(mod["name"], "Apeldoorn -> Amersfoort -> Utrecht")
         self.assertEqual(mod["version"], "2.0")
         self.assertEqual(mod["state"], "ready")
@@ -851,15 +864,9 @@ class HubProxyAndUploadQATests(LocalApiQACase):
 
         remote = self.local("GET", "/api/hub/mods")
         self.assertEqual([item["id"] for item in remote["mods"]], [mod["id"]])
-        self.assertEqual(remote["mods"][0]["name"],
-                         "Apeldoorn -> Amersfoort -> Utrecht")
+        self.assertEqual(remote["mods"][0]["name"], "Apeldoorn -> Amersfoort -> Utrecht")
         self.assertNotIn(HUB_TOKEN, json.dumps(remote))
         self.assertEqual(self.store.list_mods(), [])
-
-        activity = self.local("GET", "/api/activity")
-        text = json.dumps(activity)
-        self.assertIn(package.name, text)
-        self.assertNotIn(HUB_TOKEN, text)
 
         # The proxied plan and detail endpoints expose no token or package bytes.
         plan = self.local("GET", f"/api/hub/mods/{mod['id']}/plan")
@@ -867,51 +874,6 @@ class HubProxyAndUploadQATests(LocalApiQACase):
         detail = self.local("GET", f"/api/hub/mods/{mod['id']}")
         self.assertEqual(detail["mod"]["id"], mod["id"])
         self.assertNotIn(HUB_TOKEN, json.dumps(detail))
-
-    def test_upload_rejects_duplicate_bad_extension_missing_and_symlink(self):
-        self.configure_hub()
-        package = write_zip(
-            self.root / "Uploads" / "Duplicate.zip",
-            {"Assets/QA/Duplicate/a.bin": b"duplicate"},
-        )
-        first = self.upload_local(package)
-        duplicate, output = self.local_quiet(
-            "POST", "/api/hub/upload", {"path": str(package)}, status=409
-        )
-        self.assertIn("error", duplicate)
-        self.assertNotIn(HUB_TOKEN, output)
-
-        text_file = self.root / "Uploads" / "not-a-package.txt"
-        text_file.write_text("not a package", encoding="utf-8")
-        bad, _ = self.local_quiet(
-            "POST", "/api/hub/upload", {"path": str(text_file)}, status=400
-        )
-        self.assertIn("Unsupported package type", bad["error"])
-
-        missing, _ = self.local_quiet(
-            "POST", "/api/hub/upload",
-            {"path": str(self.root / "Uploads" / "absent.zip")}, status=400
-        )
-        self.assertIn("not found", missing["error"].lower())
-
-        link = self.root / "Uploads" / "link.zip"
-        link.symlink_to(package)
-        symlink, _ = self.local_quiet(
-            "POST", "/api/hub/upload", {"path": str(link)}, status=400
-        )
-        self.assertIn("not a link", symlink["error"])
-
-        # Invalid dependency metadata is rejected before any hub write.
-        second = write_zip(
-            self.root / "Uploads" / "Second.zip",
-            {"Assets/QA/Second/a.bin": b"second"},
-        )
-        invalid, _ = self.local_quiet(
-            "POST", "/api/hub/upload",
-            {"path": str(second), "dependencies": "asset-pack"}, status=400
-        )
-        self.assertIn("dependencies", invalid["error"])
-        self.assertEqual(len(self.local("GET", "/api/hub/mods")["mods"]), 1)
 
     def test_localisation_parse_endpoint(self):
         parsed = self.local("POST", "/api/localisation/parse", {
@@ -939,10 +901,10 @@ class HubInstallQATests(LocalApiQACase):
             self.root / "Install" / "Route.zip",
             {"Assets/QA/Route/marker.bin": b"route"},
         )
-        dep_mod = self.upload_local(dep, extra={
+        dep_mod = self.seed_hub_package(dep, extra={
             "localised": "[V1.0] Asset Pack",
         })["mod"]
-        route_mod = self.upload_local(route, extra={
+        route_mod = self.seed_hub_package(route, extra={
             "dependencies": [dep_mod["slug"]],
             "localised": "[V2.0] Route",
         })["mod"]
@@ -995,13 +957,13 @@ class HubInstallQATests(LocalApiQACase):
             self.root / "Install" / "StopRoute.zip",
             {"Assets/QA/StopRoute/marker.bin": b"stop route"},
         )
-        good_mod = self.upload_local(good, extra={
+        good_mod = self.seed_hub_package(good, extra={
             "localised": "[V1.0] Good Pack",
         })["mod"]
-        broken_mod = self.upload_local(broken, extra={
+        broken_mod = self.seed_hub_package(broken, extra={
             "localised": "[V1.0] Broken Pack",
         })["mod"]
-        route_mod = self.upload_local(selected, extra={
+        route_mod = self.seed_hub_package(selected, extra={
             "dependencies": [good_mod["slug"], broken_mod["slug"]],
             "localised": "[V3.0] Stop Route",
         })["mod"]
@@ -1035,7 +997,7 @@ class HubInstallQATests(LocalApiQACase):
             self.root / "Install" / "MissingRoute.zip",
             {"Assets/QA/MissingRoute/marker.bin": b"missing"},
         )
-        mod = self.upload_local(package, extra={
+        mod = self.seed_hub_package(package, extra={
             "dependencies": ["ghost-dependency"],
             "localised": "[V1.0] Missing Route",
         })["mod"]
@@ -1209,13 +1171,13 @@ class StoredKeyPreviewQATests(unittest.TestCase):
 
 
 class VersionQATests(unittest.TestCase):
-    def test_all_version_surfaces_are_0_7_0(self):
-        self.assertEqual(APP_VERSION, "0.7.0")
-        self.assertEqual(tscmod.__version__, "0.7.0")
-        self.assertEqual(HUB_VERSION, "0.7.0")
-        self.assertEqual(hub.HUB_VERSION, "0.7.0")
+    def test_all_version_surfaces_are_0_8_0(self):
+        self.assertEqual(APP_VERSION, "0.8.0")
+        self.assertEqual(tscmod.__version__, "0.8.0")
+        self.assertEqual(HUB_VERSION, "0.8.0")
+        self.assertEqual(hub.HUB_VERSION, "0.8.0")
         source = (REPO_ROOT / "tools" / "make_release.py").read_text(encoding="utf-8")
-        self.assertRegex(source, r'(?m)^VERSION = "0\.7\.0"$')
+        self.assertRegex(source, r'(?m)^VERSION = "0\.8\.0"$')
 
     def test_local_and_hub_health_report_the_version(self):
         tmp = tempfile.TemporaryDirectory(prefix="tsc-s6-version-")
@@ -1249,7 +1211,7 @@ class VersionQATests(unittest.TestCase):
             local_health = json.loads(response.read())
         finally:
             connection.close()
-        self.assertEqual(local_health["version"], "0.7.0")
+        self.assertEqual(local_health["version"], "0.8.0")
 
         connection = http.client.HTTPConnection(
             "127.0.0.1", hub_server.server_address[1], timeout=20
@@ -1262,7 +1224,7 @@ class VersionQATests(unittest.TestCase):
             hub_health = json.loads(response.read())
         finally:
             connection.close()
-        self.assertEqual(hub_health["version"], "0.7.0")
+        self.assertEqual(hub_health["version"], "0.8.0")
 
 
 if __name__ == "__main__":
