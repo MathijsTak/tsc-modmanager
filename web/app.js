@@ -22,8 +22,9 @@ class ApiResponseError extends Error {
     this.code=data?.ok===false&&typeof data.code==='string'?data.code:null;
   }
 }
-async function api(path, body, method=body===undefined?'GET':'POST') {
+async function api(path, body, method=body===undefined?'GET':'POST', signal) {
   const opts={method,headers:{'X-TSC-Local':'1'}};
+  if(signal)opts.signal=signal;
   if(method==='GET'&&(path==='diagnostics'||/^keys\/\d+$/.test(path)))opts.cache='no-store';
   if(body!==undefined) {opts.headers['Content-Type']='application/json';opts.body=JSON.stringify(body);}
   const r=await fetch(`/api/${path}`,opts); const d=await r.json(); if(!r.ok||d?.ok===false) throw new ApiResponseError(r.status,d); return d;
@@ -1226,7 +1227,24 @@ function renderRoutes(){
 }
 let scanInProgress=false,scanRoutesLoading=false,scanRootValid=false,scanRoutesRequest=0;
 let savedScanRevision=0;
-function syncScanStart(){$('scan-start').disabled=scanInProgress||scanRoutesLoading||!scanRootValid;}
+const SCAN_MAX_WAIT_MS=35*60*1000,SCAN_POLL_MS=600,SCAN_REQUEST_TIMEOUT_MS=30000,SCAN_CANCEL_REQUEST_TIMEOUT_MS=15000,SCAN_CANCEL_CONFIRM_MS=2*60*1000;
+const SCAN_TERMINAL=new Set(['done','partial','cancelled','timeout','error']);
+// The job id is kept after polling stops so the operator can cancel or check the same job.
+const scanState={generation:0,jobId:'',watching:false,cancelRequested:false,terminal:''};
+const scanJobActive=()=>!!scanState.jobId&&!scanState.terminal;
+function syncScanStart(){
+  const active=scanJobActive();
+  $('scan-start').disabled=scanInProgress||scanRoutesLoading||!scanRootValid||active;
+  const cancel=$('scan-cancel');
+  if(cancel){
+    cancel.classList.toggle('hidden',!active);
+    cancel.disabled=!active||scanState.cancelRequested;
+    cancel.textContent=scanState.cancelRequested?'Cancelling scan…':'Cancel scan';
+    if(scanState.cancelRequested)cancel.setAttribute('aria-busy','true');else cancel.removeAttribute('aria-busy');
+  }
+  const check=$('scan-check'),showCheck=active&&!scanState.watching&&!scanInProgress;
+  if(check){check.classList.toggle('hidden',!showCheck);check.disabled=!showCheck||scanState.cancelRequested;}
+}
 async function loadScanner(){
   const request=++scanRoutesRequest;
   scanRoutesLoading=true;syncScanStart();
@@ -1270,37 +1288,143 @@ function refreshSavedScanViews(){
     if(revision===savedScanRevision&&updates.some(update=>update.status==='rejected'))toast('Saved scans could not be refreshed in every view. Try Refresh.','err');
   });
 }
+async function scannerRequest(path,body,method=body===undefined?'GET':'POST',timeoutMs=SCAN_REQUEST_TIMEOUT_MS){
+  // Per-request bound: a hung fetch is aborted instead of blocking the scan forever.
+  const controller=typeof AbortController==='function'?new AbortController():null;
+  const started=Date.now();let timer=null;
+  const arm=()=>{if(!controller)return;const left=timeoutMs-(Date.now()-started);if(left<=0){controller.abort();return;}timer=setTimeout(arm,Math.min(left,250));};
+  if(controller)timer=setTimeout(arm,Math.min(timeoutMs,250));
+  try{return await api(path,body,method,controller?controller.signal:undefined);}
+  catch(e){if(controller&&controller.signal.aborted)throw Error(`The scanner did not respond within ${Math.round(timeoutMs/1000)}s.`);throw e;}
+  finally{if(timer)clearTimeout(timer);}
+}
+function renderScanTerminal(job){
+  const state=job.state,r=job.result;
+  if(state==='error'||state==='cancelled'||state==='timeout'){
+    const labels={error:'Scan failed.',cancelled:'Scan cancelled.',timeout:'Scan timed out.'};
+    const fallback={error:'The scan failed.',cancelled:'The scan was cancelled.',timeout:'The scan hit its time limit and was stopped.'};
+    $('scan-progress-label').textContent=labels[state];
+    showProgress('scan-progress-bar',false);
+    $('scan-result').innerHTML=banner(job.error||fallback[state],state==='cancelled'?'warn':'bad');
+    if(state!=='error')refreshSavedScanViews();
+    return state;
+  }
+  const partial=state==='partial'||(state==='done'&&r?.partial===true);
+  if(partial)renderScanProgress({label:'Scan incomplete'});else renderScanProgress(job.progress||{});
+  if(!$('scan-progress-bar').hasAttribute('value'))showProgress('scan-progress-bar',false);
+  const result=partial
+    ?banner(`Scan incomplete: ${evidenceCount(r.saved_routes,'route')} saved, ${evidenceCount(r.skipped_routes,'route')} skipped. For skipped routes, previously saved evidence was kept where available and was not rechecked.${r.warning_count?` ${evidenceCount(r.warning_count,'warning')}.`:''}`)
+    :banner(`Scan complete: ${r.routes} route(s), ${r.scenarios} scenario(s), ${fmt(r.files)} files, ${fmt(r.references)} references${r.warning_count?`, ${r.warning_count} warning(s)`:''}.`,'ok');
+  $('scan-result').innerHTML=result+scanWarnings(r||{});
+  refreshSavedScanViews();
+  return state;
+}
+function endScanJob(job){
+  scanState.terminal=job&&job.state?job.state:'lost';
+  scanState.watching=false;scanState.cancelRequested=false;
+  scanState.generation++;
+  if(job&&SCAN_TERMINAL.has(job.state))renderScanTerminal(job);
+  syncScanStart();
+}
+function loseScanJob(message){
+  scanState.terminal='lost';scanState.watching=false;scanState.cancelRequested=false;
+  scanState.generation++;
+  showProgress('scan-progress-bar',false);
+  $('scan-progress-label').textContent='Scan job no longer available.';
+  $('scan-result').innerHTML=banner(`${message||'The scan job is no longer available on the server.'} Check saved scans before starting another scan.`,'bad');
+  syncScanStart();
+}
+function scanWaitExpired(jobId,confirming){
+  scanState.watching=false;scanState.cancelRequested=false;
+  showProgress('scan-progress-bar',false);
+  if(confirming){
+    $('scan-progress-label').textContent='Cancellation not confirmed.';
+    $('scan-result').innerHTML=banner(`The scanner did not confirm the cancellation of job ${jobId} within ${Math.round(SCAN_CANCEL_CONFIRM_MS/60000)} minutes. Job ${jobId} may still be running on the server. Use Cancel scan to try again, or Check scan status later.`,'warn');
+  }else{
+    $('scan-progress-label').textContent='Scan still running.';
+    $('scan-result').innerHTML=banner(`The scan is still running after ${Math.round(SCAN_MAX_WAIT_MS/60000)} minutes, so the manager stopped waiting. Nothing was cancelled: job ${jobId} may still be running on the server. Use Cancel scan to stop it, then check Saved scans before starting another scan.`,'warn');
+  }
+  syncScanStart();
+}
+async function watchScanJob(mode='watch'){
+  const jobId=scanState.jobId,generation=scanState.generation;
+  const confirming=mode==='confirm';
+  const deadline=Date.now()+(confirming?SCAN_CANCEL_CONFIRM_MS:SCAN_MAX_WAIT_MS);
+  scanState.watching=true;syncScanStart();
+  let lastLabel='';
+  try{
+    for(;;){
+      if(generation!==scanState.generation||jobId!==scanState.jobId)return;
+      if(Date.now()>=deadline){scanWaitExpired(jobId,confirming||scanState.cancelRequested);return;}
+      let job;
+      try{
+        ({job}=await scannerRequest(`scanner/jobs/${jobId}`,undefined,'GET',Math.max(1000,Math.min(SCAN_REQUEST_TIMEOUT_MS,deadline-Date.now()))));
+      }catch(e){
+        if(generation!==scanState.generation||jobId!==scanState.jobId)return;
+        if(e.status===404){loseScanJob(e.message);return;}
+        $('scan-progress-label').textContent=`Scanner not responding. ${e.message}${scanState.cancelRequested?' Still waiting to confirm cancellation.':''}`;
+        await new Promise(res=>setTimeout(res,Math.min(SCAN_POLL_MS*2,Math.max(0,deadline-Date.now()))));
+        continue;
+      }
+      if(generation!==scanState.generation||jobId!==scanState.jobId)return;
+      if(SCAN_TERMINAL.has(job.state)){endScanJob(job);return;}
+      if(scanState.cancelRequested){
+        renderScanProgress({label:'Cancellation requested; waiting for the scanner to confirm…'});
+      }else{
+        const pr=job.progress||{};
+        renderScanProgress(pr);
+        if(pr.label&&pr.label!==lastLabel){lastLabel=pr.label;$('scan-log').textContent+=pr.label+'\n';$('scan-log').scrollTop=$('scan-log').scrollHeight;}
+      }
+      await new Promise(res=>setTimeout(res,Math.min(SCAN_POLL_MS,Math.max(0,deadline-Date.now()))));
+    }
+  }finally{
+    if(generation===scanState.generation){scanState.watching=false;syncScanStart();}
+  }
+}
+async function cancelScan(){
+  if(!scanJobActive()||scanState.cancelRequested)return;
+  const jobId=scanState.jobId,generation=scanState.generation;
+  scanState.cancelRequested=true;syncScanStart();
+  renderScanProgress({label:'Requesting cancellation…'});
+  let job=null,error=null;
+  try{({job}=await scannerRequest(`scanner/jobs/${jobId}/cancel`,{},'POST',SCAN_CANCEL_REQUEST_TIMEOUT_MS));}
+  catch(e){error=e;}
+  if(generation!==scanState.generation||jobId!==scanState.jobId)return;
+  if(error){
+    scanState.cancelRequested=false;syncScanStart();
+    $('scan-progress-label').textContent='Cancellation request failed.';
+    $('scan-result').innerHTML=banner(`Cancellation could not be confirmed: ${error.message} The scan may still be running.`,'bad');
+    return;
+  }
+  if(job&&SCAN_TERMINAL.has(job.state)){endScanJob(job);return;}
+  if(!scanState.watching){void watchScanJob('confirm');return;}
+  renderScanProgress({label:'Cancellation requested; waiting for the scanner to confirm…'});
+  syncScanStart();
+}
+function checkScan(){
+  if(!scanJobActive()||scanState.watching)return;
+  scanState.cancelRequested=false;syncScanStart();
+  renderScanProgress({label:'Checking scan status…'});
+  void watchScanJob('watch');
+}
 async function startScan(){
   if(scanInProgress||$('scan-start').disabled)return;
   const ids=[...document.querySelectorAll('.scan-route-check:checked')].map(x=>x.value);
   if(!ids.length)throw Error('Select at least one route to scan.');
-  scanInProgress=true;syncScanStart();
+  scanInProgress=true;
+  scanState.generation++;scanState.jobId='';scanState.terminal='';scanState.cancelRequested=false;scanState.watching=false;
+  syncScanStart();
   $('scan-progress').classList.remove('hidden');showProgress('scan-progress-bar',true);
   $('scan-log-wrap').classList.remove('hidden');$('scan-log').textContent='';$('scan-result').replaceChildren();
   renderScanProgress({label:'Starting scanner…'});
   let jobStarted=false;
   try{
-    const d=await api('scanner/run',{route_ids:ids,include_scenarios:$('scan-include-scenarios').checked});
+    const d=await scannerRequest('scanner/run',{route_ids:ids,include_scenarios:$('scan-include-scenarios').checked});
     jobStarted=true;
-    let lastLabel='';
-    for(;;){
-      const {job}=await api(`scanner/jobs/${d.job_id}`),pr=job.progress||{};
-      if(job.state==='error'){$('scan-progress-label').textContent='Scan failed.';showProgress('scan-progress-bar',false);$('scan-result').innerHTML=banner(job.error||'The scan failed.','bad');return;}
-      const r=job.result,partial=job.state==='partial'||(job.state==='done'&&r?.partial===true);
-      const progress=partial?{label:'Scan incomplete'}:pr;
-      renderScanProgress(progress);
-      if(progress.label&&progress.label!==lastLabel){lastLabel=progress.label;$('scan-log').textContent+=progress.label+'\n';$('scan-log').scrollTop=$('scan-log').scrollHeight;}
-      if(partial||job.state==='done'){
-        if(!$('scan-progress-bar').hasAttribute('value'))showProgress('scan-progress-bar',false);
-        const result=partial
-          ?banner(`Scan incomplete: ${evidenceCount(r.saved_routes,'route')} saved, ${evidenceCount(r.skipped_routes,'route')} skipped. For skipped routes, previously saved evidence was kept where available and was not rechecked.${r.warning_count?` ${evidenceCount(r.warning_count,'warning')}.`:''}`)
-          :banner(`Scan complete: ${r.routes} route(s), ${r.scenarios} scenario(s), ${fmt(r.files)} files, ${fmt(r.references)} references${r.warning_count?`, ${r.warning_count} warning(s)`:''}.`,'ok');
-        $('scan-result').innerHTML=result+scanWarnings(r);
-        refreshSavedScanViews();
-        return;
-      }
-      await new Promise(res=>setTimeout(res,600));
-    }
+    if(!d.job_id)throw Error('The scanner did not return a job id.');
+    scanState.jobId=String(d.job_id);
+    syncScanStart();
+    await watchScanJob('watch');
   }catch(e){
     showProgress('scan-progress-bar',false);
     $('scan-progress-label').textContent='Scan progress unavailable.';
@@ -1831,6 +1955,7 @@ $('hub-mods-search').addEventListener('input',renderHubMods);
 action('hub-mods-body',hubAction);action('hub-mod-detail',hubAction);action('hub-plan',hubAction);
 $('routes-refresh').addEventListener('click',loadRoutes);
 $('scan-start').addEventListener('click',run(null,startScan));click('scan-select-all',()=>scanCheck(true));click('scan-select-none',()=>scanCheck(false));
+$('scan-cancel').addEventListener('click',run(null,cancelScan));$('scan-check').addEventListener('click',run(null,checkScan));
 $('routes-search').addEventListener('input',renderRoutes);
 $('route-select').addEventListener('change',()=>void openRoute(val('route-select')));
 action('routes-body',(_,id)=>openRoute(id));

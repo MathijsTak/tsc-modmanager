@@ -38,6 +38,11 @@ TRACKED_FILES_MAX_OFFSET = 25_000
 MAX_INSTALL_PREVIEWS = 100
 MAX_TRACKED_REVIEWS = 32
 TRACKED_REVIEW_TTL_SECONDS = 300
+SCAN_TIMEOUT_SECONDS = 1800
+SCAN_STOP_MESSAGES = {
+    "cancelled": "Scan cancelled.",
+    "timeout": "Scan timed out.",
+}
 TRACKED_MOD_FIELDS = ("name", "version", "provider", "product", "category")
 HUB_MAX_UPLOAD_BYTES = 2048 * 1024 * 1024
 LOCALISATION_MAX_BYTES = 64 * 1024
@@ -812,18 +817,33 @@ def _hub_install(store, mod_id: int, raw_overrides) -> dict:
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
+class _ScanInterrupted(Exception):
+    """Internal stop signal raised by a scan progress callback.
+
+    The worker turns this into a terminal `cancelled`/`timeout` job state with a
+    fixed message; callers never see this exception.
+    """
+
+    def __init__(self, state: str):
+        super().__init__(state)
+        self.state = state
+
+
 def _start_scan_job(server, root: str, route_ids, include_scenarios: bool) -> str:
     with server.jobs_lock:
         running = [j for j in server.jobs.values() if j.get("state") == "running"]
         if running:
             raise ApiError("A scan is already running. Wait for it to finish.", 409)
         job_id = uuid.uuid4().hex[:12]
+        now = time.time()
         job = {
             "id": job_id,
             "state": "running",
             "progress": {"current": 0, "total": 0, "label": "Starting scanner…"},
             "result": None,
             "error": None,
+            "cancel_requested": False,
+            "deadline": now + float(SCAN_TIMEOUT_SECONDS),
             "started_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
             "updated_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
         }
@@ -843,6 +863,13 @@ def _start_scan_job(server, root: str, route_ids, include_scenarios: bool) -> st
 
     def progress(current, total, label):
         with server.jobs_lock:
+            # Stop at the next checked step. A route snapshot is only committed
+            # after its progress calls return, so the route in flight is never
+            # committed once the job is asked to stop.
+            if job.get("cancel_requested"):
+                raise _ScanInterrupted("cancelled")
+            if time.time() >= job.get("deadline", float("inf")):
+                raise _ScanInterrupted("timeout")
             job["progress"] = {"current": current, "total": total, "label": label}
             job["updated_at"] = time.strftime("%Y-%m-%dT%H:%M:%S")
 
@@ -865,6 +892,24 @@ def _start_scan_job(server, root: str, route_ids, include_scenarios: bool) -> st
                 "total": 0 if partial else saved_steps,
                 "label": "Scan incomplete" if partial else "Scan complete",
             })
+        except _ScanInterrupted as stop:
+            # Already-scanned route snapshots stay committed; the interrupted
+            # route was never written. Keep the terminal payload minimal.
+            state = stop.state if stop.state in SCAN_STOP_MESSAGES else "cancelled"
+            if store is not None:
+                try:
+                    store.close()
+                except Exception:
+                    pass
+            set_job(
+                state=state,
+                result=None,
+                error=SCAN_STOP_MESSAGES[state],
+                progress={
+                    "current": 0, "total": 0,
+                    "label": "Scan cancelled" if state == "cancelled" else "Scan timed out",
+                },
+            )
         except Exception as exc:  # report to the UI instead of killing the server thread
             traceback.print_exc()
             if store is not None:
@@ -1489,6 +1534,17 @@ class Handler(BaseHTTPRequestHandler):
 
         self._with_store(handle)
 
+    def _cancel_scan_job(self, job_id: str) -> dict:
+        """Request cancellation of a running scan; no-op for terminal jobs."""
+        with self.server.jobs_lock:
+            job = self.server.jobs.get(job_id)
+            if job is None:
+                raise ApiError("Scan job not found", 404)
+            if job.get("state") == "running":
+                job["cancel_requested"] = True
+                job["updated_at"] = time.strftime("%Y-%m-%dT%H:%M:%S")
+            return {"ok": True, "job": _job_snapshot(job)}
+
     # -- POST -------------------------------------------------------------
     def do_POST(self):
         parsed = urllib.parse.urlparse(self.path)
@@ -1591,6 +1647,11 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/keys/import":
                 result = keys_mod.import_key_file(store, str(body.get("path") or ""))
                 return {"ok": True, **result}
+            if path.startswith("/api/scanner/jobs/"):
+                parts = [part for part in path.split("/") if part]
+                if len(parts) == 5 and parts[:3] == ["api", "scanner", "jobs"] and parts[4] == "cancel":
+                    return self._cancel_scan_job(parts[3])
+                raise ApiError("Unknown API endpoint", 404)
             if path == "/api/scanner/run":
                 root = store.get_setting("railworks_root", "")
                 status = config.inspect_railworks(root)

@@ -33,6 +33,7 @@ let hubInstallReply=null,hubPlanOverride=null,mockPlanSeq=0;
 let catalogueHold=null,planHold=null,hubInstallHold=null,hubDetailHold=null;
 let scanStub=false,scanStarts=0,scanPolls=0,allowScanFinish=null;
 let scanJobOverride=null,scanRoutesOverride=null,savedRoutesOverride=null;
+let scanHang=false,scanCancelCalls=0,scanCancelReply=null;
 let evidenceStub=false,routeDetailHold=null,missingHold=null,libraryHold=null;
 const evidencePath=leaf=>`Assets/Fixture/Shared/${leaf}.bin`;
 const fixtureScope=(type,id='',route='fixture-a')=>({route_id:route,route_name:route==='fixture-a'?'Fixture A':'Fixture B',scope_type:type,scenario_id:id,aggregate:type==='aggregate',scope_name:id?'Scenario: Night':''});
@@ -60,7 +61,7 @@ const installFixture=(source,name)=>{const token='mock-plan-'+(++mockPlanSeq);mo
 const jsonReply=(status,body)=>({ok:status>=200&&status<300,status,json:async()=>body});
 const realFetch=fetch;
 const fire=(el,type,init={})=>{const ev=new window.Event(type,{bubbles:true});for(const [k,v] of Object.entries(init))Object.defineProperty(ev,k,{value:v});el.dispatchEvent(ev);};
-vm.runInNewContext(fs.readFileSync('web/app.js','utf8'),{document,Event:window.Event,URL:localURL,Date:localDate,Blob,clearTimeout,setTimeout:(fn,ms)=>{const timer=setTimeout(fn,ms);timer.unref();return timer;},confirm:()=>true,fetch:async (resource,opts={})=>{const target=new URL(resource,url);assert.equal(target.origin,new URL(url).origin,'UI may only contact its local backend');
+vm.runInNewContext(fs.readFileSync('web/app.js','utf8'),{document,Event:window.Event,AbortController,URL:localURL,Date:localDate,Blob,clearTimeout,setTimeout:(fn,ms)=>{const timer=setTimeout(fn,ms);timer.unref();return timer;},confirm:()=>true,fetch:async (resource,opts={})=>{const target=new URL(resource,url);assert.equal(target.origin,new URL(url).origin,'UI may only contact its local backend');
   if(target.pathname==='/api/fresh/reset'){const resetBody=JSON.parse(opts.body||'{}');resetCalls.push(resetBody);if(!resetBody.keep_settings){registrySavedRoot='';mockSettingsCleared=true;}if(holdReset)await new Promise(resolve=>{releaseReset=resolve;});if(resetFail)return {ok:false,status:resetFail.status,json:async()=>({ok:false,error:resetFail.error})};freshState={fresh_start:true,checklist:freshState.checklist.map((x,i)=>({...x,done:i===0?true:x.done}))};return {ok:true,status:200,json:async()=>({ok:true,...resetPayload})};}
   if(target.pathname==='/api/registry/status'){registryStatusCalls++;const body=registryStatusBody();if(registryOverride)Object.assign(body,registryOverride);return {ok:true,status:200,json:async()=>body};}
   if(target.pathname==='/api/registry/register'){registerCalls.push(JSON.parse(opts.body||'{}'));const rep=registerReply;return {ok:rep.status>=200&&rep.status<300,status:rep.status,json:async()=>rep.body};}
@@ -81,7 +82,13 @@ vm.runInNewContext(fs.readFileSync('web/app.js','utf8'),{document,Event:window.E
     return jsonReply(200,{ok:true,routes,root_status:{valid:true,path:game}});
   }
   if(scanStub&&target.pathname==='/api/scanner/run'){scanStarts++;return jsonReply(200,{ok:true,job_id:'synthetic'});}
+  if(scanStub&&target.pathname==='/api/scanner/jobs/synthetic/cancel'){
+    if((opts.method||'GET')!=='POST')throw Error('Cancel must use POST');
+    scanCancelCalls++;
+    return jsonReply(200,{ok:true,job:await (scanCancelReply?scanCancelReply():{state:'cancelled',error:'Scan cancelled.',result:null,progress:{current:0,total:0,label:'Scan cancelled'}})});
+  }
   if(scanStub&&target.pathname==='/api/scanner/jobs/synthetic'){
+    if(scanHang)return new Promise((resolve,reject)=>{const signal=opts.signal,abort=()=>{const err=Error('The operation was aborted.');err.name='AbortError';reject(err);};if(!signal)return reject(Error('A hung scanner poll must carry a request timeout signal'));if(signal.aborted)return abort();signal.addEventListener('abort',abort);});
     scanPolls++;
     if(scanJobOverride)return jsonReply(200,{ok:true,job:await scanJobOverride()});
     if(scanPolls===1)return jsonReply(200,{ok:true,job:{state:'running',progress:{current:0,total:0,label:'Starting scanner…'}}});
@@ -258,6 +265,86 @@ await wait(()=>$('scan-result').textContent.includes('Synthetic scanner failure'
 assert.equal($('scan-progress-label').textContent,'Scan failed.');
 assert($('scan-progress-bar').classList.contains('hidden'));
 assert.doesNotMatch($('scan-result').textContent,/Scan (incomplete|complete)/i);
+
+// S8-04: a running scan can be cancelled; the UI only claims it stopped once the job is terminal.
+assert($('scan-cancel').classList.contains('hidden'),'Cancel scan is hidden before a job is active');
+scanJobOverride=()=>({state:'running',progress:{current:1,total:3,label:'Scanned route'},result:null,error:null});
+click($('scan-start'));
+await wait(()=>!$('scan-cancel').classList.contains('hidden')&&!$('scan-cancel').disabled);
+assert.equal($('scan-cancel').textContent,'Cancel scan');
+assert.equal($('scan-check').classList.contains('hidden'),true);
+assert.equal($('scan-start').disabled,true);
+let releaseCancelPoll=null;
+scanJobOverride=()=>new Promise(resolve=>{releaseCancelPoll=resolve;});
+await wait(()=>releaseCancelPoll);
+const cancelCallsBefore=scanCancelCalls;
+scanCancelReply=()=>({state:'running',progress:{current:1,total:3,label:'Scanned route'},result:null,error:null});
+click($('scan-cancel'));
+await wait(()=>scanCancelCalls===cancelCallsBefore+1&&/Cancellation requested/.test($('scan-progress-label').textContent));
+assert.equal($('scan-cancel').disabled,true,'cancel is disabled while the request is pending');
+assert.match($('scan-cancel').textContent,/Cancelling scan/);
+assert.doesNotMatch($('scan-result').textContent,/cancelled|stopped/i,'the UI must not claim the scan stopped before the server confirms');
+assert.doesNotMatch($('scan-result').textContent,/Scan (complete|incomplete|failed)/i);
+releaseCancelPoll({state:'running',progress:{current:2,total:3,label:'Late stale route'},result:null,error:null});
+await new Promise(resolve=>setTimeout(resolve,50));
+assert.doesNotMatch($('scan-progress-label').textContent,/2 of 3|Late stale/,'a stale poll reply must not overwrite the cancelling status');
+scanJobOverride=()=>({state:'cancelled',error:'Scan cancelled.',progress:{current:2,total:3,label:'Scan cancelled'},result:null});
+await wait(()=>$('scan-result').textContent.includes('Scan cancelled.'));
+assert.equal($('scan-progress-label').textContent,'Scan cancelled.');
+assert.equal($('scan-progress-bar').classList.contains('hidden'),true);
+assert.equal($('scan-cancel').classList.contains('hidden'),true);
+assert.equal($('scan-check').classList.contains('hidden'),true);
+await wait(()=>!$('scan-start').disabled);
+
+// A server-side timeout is an explicit terminal outcome that re-enables the controls.
+scanJobOverride=()=>({state:'running',progress:{current:1,total:4,label:'Scanned route'},result:null,error:null});
+click($('scan-start'));
+await wait(()=>!$('scan-cancel').classList.contains('hidden')&&!$('scan-cancel').disabled);
+scanJobOverride=()=>({state:'timeout',error:'Scan timed out after 30 minutes.',progress:{current:1,total:4,label:'Scan timed out'},result:null});
+await wait(()=>$('scan-result').textContent.includes('Scan timed out after 30 minutes.'));
+assert.equal($('scan-progress-label').textContent,'Scan timed out.');
+assert.equal($('scan-progress-bar').classList.contains('hidden'),true);
+assert.equal($('scan-cancel').classList.contains('hidden'),true);
+await wait(()=>!$('scan-start').disabled);
+
+// Bounded overall wait: the client stops waiting, says so, and keeps the job recoverable.
+scanJobOverride=()=>({state:'running',progress:{current:1,total:9,label:'Scanning routes'},result:null,error:null});
+click($('scan-start'));
+await wait(()=>!$('scan-cancel').classList.contains('hidden'));
+const boundedPolls=scanPolls;
+await wait(()=>scanPolls>boundedPolls+1);
+clockOffset+=36*60*1000;
+await wait(()=>$('scan-result').textContent.includes('still running after 35 minutes'));
+assert.match($('scan-result').textContent,/job synthetic/);
+assert.match($('scan-result').textContent,/Nothing was cancelled/i);
+assert.match($('scan-result').textContent,/Cancel scan/);
+assert.equal($('scan-progress-label').textContent,'Scan still running.');
+assert.equal($('scan-cancel').classList.contains('hidden'),false);
+assert.equal($('scan-cancel').disabled,false);
+assert.equal($('scan-start').disabled,true,'a retained running job keeps Start scan disabled');
+await wait(()=>!$('scan-check').classList.contains('hidden')&&!$('scan-check').disabled);
+clockOffset=0;
+scanJobOverride=()=>({state:'timeout',error:'Scan timed out.',progress:{current:1,total:9,label:'Scan timed out'},result:null});
+click($('scan-check'));
+await wait(()=>$('scan-result').textContent.includes('Scan timed out.'));
+await wait(()=>!$('scan-start').disabled&&$('scan-cancel').classList.contains('hidden'));
+
+// A hung job poll is aborted by its per-request timeout instead of blocking the scan forever.
+scanJobOverride=null;scanHang=true;
+click($('scan-start'));
+await wait(()=>!$('scan-cancel').classList.contains('hidden'));
+assert.equal($('scan-start').disabled,true);
+clockOffset+=31*1000;
+await wait(()=>/Scanner not responding/.test($('scan-progress-label').textContent));
+assert.match($('scan-progress-label').textContent,/did not respond within 30s/);
+assert.doesNotMatch($('scan-result').textContent,/Scan (complete|incomplete|cancelled)/i);
+assert.equal($('scan-cancel').classList.contains('hidden'),false);
+clockOffset=0;
+scanHang=false;
+scanJobOverride=()=>({state:'cancelled',error:'Scan cancelled.',progress:{},result:null});
+click($('scan-cancel'));
+await wait(()=>$('scan-result').textContent.includes('Scan cancelled.')&&!$('scan-start').disabled);
+assert.equal($('scan-cancel').classList.contains('hidden'),true);
 await goTab('dashboard');scanStub=false;
 // Routes and missing evidence default to summaries. Exact paths are opt-in;
 // owner, evidence state and scenario filters intersect without guessing owners.

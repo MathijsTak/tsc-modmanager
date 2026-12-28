@@ -231,8 +231,11 @@ needed.
   RailWorks `serz.exe` (or reads plain XML-text `.bin` files when `serz.exe`
   is absent), and stores route, per-scenario and all-scenarios results.
   Select routes, choose whether to include scenarios, and press **Start
-  scan**; progress and warnings appear in the tab. The older **Settings →
-  Import scanner state** path still accepts TscRouteScanner's `state.json`
+  scan**; progress and warnings appear in the tab. A running scan can be
+  stopped with **Cancel scan**, and a scan that exceeds the server time limit
+  ends as timed out without replacing evidence for the interrupted route.
+  The older **Settings → Import scanner state** path still accepts
+  TscRouteScanner's `state.json`
   (normally `%LOCALAPPDATA%\TscRouteScanner\state.json`).
 - **Routes & dependents:** Select a route to see grouped summaries with asset,
   route and dependent-scope counts. Filter by **Tracked owner**, **Asset evidence
