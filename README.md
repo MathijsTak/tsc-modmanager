@@ -6,19 +6,17 @@ files, and check saved route and scenario references. An optional central hub
 (Docker) can hold a shared package library on a NAS; the local manager remains
 the only thing that installs into RailWorks.
 
-**Sprint 8 candidate (`0.8.0`) — not released yet.** Wait until the release
-gates pass and the matching artifacts are published before using the pull-only
-Hub deployment instructions below.
+**Version `0.8.0` is released.** Use the matching [v0.8.0 release](https://github.com/MathijsTak/tsc-modmanager/releases/tag/v0.8.0) and the pull-only Hub deployment instructions below.
 
 ## Manager downloads
 
-- **Windows x64 — `TSC-ModManager-0.8.0-windows-x64.zip`:** The candidate
+- **Windows x64 — `TSC-ModManager-0.8.0-windows-x64.zip`:** The release
   bundles the unmodified `7z.exe` and adjacent `7z.dll` from the official
   7-Zip 26.06 release under `vendor/7zip/windows-x64/`. Both files are pinned
   by SHA-256 and neither has an Authenticode signature. Keep the pair together
   when extracting the ZIP. Extract into a directory you trust that other users
   cannot write to, and keep the app directory trusted. Native Windows runtime
-  testing is still pending.
+  testing was not performed in the build environment.
 - **Source — `TSC-ModManager-0.8.0.zip`:** The default build is binary-free.
   For local RAR preview from source or on other operating systems, provide a
   full 7-Zip CLI (`7z` or `7zz`) with RAR and RAR5 support. If it isn't found
@@ -27,12 +25,10 @@ Hub deployment instructions below.
 Neither build downloads 7-Zip at runtime.
 
 The corresponding source for **both** bundled 7-Zip files is
-`7z2606-src.tar.xz`, a separate attachment to be published alongside the
-Windows x64 ZIP, not inside it. The ZIP includes `vendor/7zip/NOTICE.txt`,
+`7z2606-src.tar.xz`, published beside the Windows x64 ZIP, not inside it. The
+ZIP includes `vendor/7zip/NOTICE.txt`,
 `vendor/7zip/windows-x64/License.txt`, `vendor/7zip/LGPL-2.1.txt`, and
-`vendor/7zip/unRarLicense.txt`. The candidate CI artifact
-`release-0.8.0-<commit>` stages the Windows ZIP and source attachment together;
-it is not a published release.
+`vendor/7zip/unRarLicense.txt`.
 
 ## Quick start
 
@@ -283,9 +279,8 @@ dependency plans. Start publishing from **Installed mods** and installing from
 ### Install a pull-only Custom App
 
 Use the [TrueNAS/HexOS runbook and paste-ready YAML](hub/README.md#deploy-on-truenashexos).
-It targets `ghcr.io/mathijstak/tscmod-hub:0.8.0` for the **unreleased Sprint 8
-candidate**. Do not pull the tag until the release gates pass and the image
-is published. After publication, go to
+It targets `ghcr.io/mathijstak/tscmod-hub:0.8.0` for the released Sprint 8
+image. Go to
 **Apps → Discover Apps → ⋮ → Install via YAML** in TrueNAS (labels vary by
 version). HexOS users can use the underlying TrueNAS UI: the Hub appears as
 an installed Custom App, not in the curated HexOS app catalog.

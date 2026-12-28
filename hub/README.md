@@ -46,10 +46,8 @@ the external 7-Zip requirement for source installs and other platforms.
 
 ## Deploy on TrueNAS/HexOS
 
-This pull-only Custom App targets `ghcr.io/mathijstak/tscmod-hub:0.8.0`
-for the **unreleased Sprint 8 candidate**. Do not pull this tag until the
-release gates pass and the matching image is published. After publication,
-no repository, Dockerfile or build step is needed. For an
+This pull-only Custom App targets the released `ghcr.io/mathijstak/tscmod-hub:0.8.0`
+image; no repository, Dockerfile or build step is needed. For an
 immutable pin, replace the image reference with
 `ghcr.io/mathijstak/tscmod-hub@sha256:<published-image-digest>` using the
 digest from that release, not the checksum of the manager ZIP.
@@ -159,8 +157,7 @@ been live-tested on TrueNAS/HexOS.
 
 On a Docker host with Compose v2, save the same YAML as `hub-compose.yml`
 in a private directory outside the repository, readable only by the local
-operator. Replace the mountpoint and token as above, and run only after the
-`0.8.0` image is published:
+operator. Replace the mountpoint and token as above, and run:
 
 ```sh
 docker compose -f hub-compose.yml pull hub
@@ -173,8 +170,8 @@ Use the same health and sign-in checks. This is an alternative to the Apps
 UI, not a second deployment to run alongside it on the same dataset.
 
 If you already have the repository, its [`docker-compose.yml`](../docker-compose.yml)
-pins the same candidate image, `ghcr.io/mathijstak/tscmod-hub:0.8.0`.
-After the image is published, copy
+pins the same image, `ghcr.io/mathijstak/tscmod-hub:0.8.0`.
+Then copy
 `hub/.env.example` to `.env` in the repository root, keep it readable only by
 the local operator, and set `TSCMM_HUB_TOKEN` to your generated secret and
 `TSCMM_HUB_DATA` to the existing absolute dataset mountpoint. This file uses
